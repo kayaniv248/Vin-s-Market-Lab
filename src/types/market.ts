@@ -1,0 +1,825 @@
+export interface Candle {
+  time: number; // unix seconds
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface IndexQuote {
+  symbol: string;
+  label: string;
+  ltp: number;
+  prev: number;
+  pct: number;
+  high: number;
+  low: number;
+  spark: number[];
+  times: number[];
+}
+
+export interface StockTick {
+  sym: string;
+  name: string;
+  sector: string;
+  group: string;
+  ltp: number;
+  prev: number;
+  open: number;
+  high: number;
+  low: number;
+  pct: number;
+  fromOpen: number;
+  volume: number;
+  spark: number[];
+  times: number[];
+}
+
+export interface SectorChip {
+  name: string;
+  count: number;
+  avgPct: number;
+  advances: number;
+  declines: number;
+  leader: string;
+  laggard: string;
+}
+
+export interface SmartMoneySnapshot {
+  updatedAt: string;
+  marketStatus: 'open' | 'pre-open' | 'closed';
+  source: 'upstox' | 'yahoo';
+  indices: IndexQuote[];
+  breadth: {
+    advances: number;
+    declines: number;
+    unchanged: number;
+    total: number;
+  };
+  groups: SectorChip[];
+  stocks: StockTick[];
+  replaySteps: {
+    minute: number;
+    label: string;
+    niftyPct: number;
+    stocks: { sym: string; pct: number; ltp: number; group: string }[];
+  }[];
+}
+
+export type HorizonRange = 'today' | 'w1' | 'm1' | 'm3';
+
+export interface NewsItem {
+  title: string;
+  source: string;
+  link: string;
+  time: string;
+  tag: 'RESULTS' | 'POLICY' | 'NEWS';
+  sector?: string;
+}
+
+export interface SectorSummary {
+  name: string;
+  index: string;
+  group: string;
+  v: number | null;
+  today: number | null;
+  w1: number | null;
+  m1: number | null;
+  m3: number | null;
+  rank: number | null;
+  n: number;
+  beatNifty: boolean;
+  leader: { sym: string; pct: number } | null;
+}
+
+export interface SectorHorizonResponse {
+  range: HorizonRange;
+  updatedAt: string;
+  marketStatus: 'open' | 'pre-open' | 'closed';
+  nifty: {
+    last: number | null;
+    v: number | null;
+    today: number | null;
+    w1: number | null;
+    m1: number | null;
+    m3: number | null;
+  };
+  groups: string[];
+  sectors: SectorSummary[];
+  news: NewsItem[];
+}
+
+export interface SectorStockRow {
+  sym: string;
+  name: string;
+  sector: string;
+  group: string;
+  ltp: number | null;
+  pct: number | null;
+  w1: number | null;
+  m1: number | null;
+  m3: number | null;
+  above50: boolean | null;
+  nearHigh: boolean;
+  volRatio: number | null;
+  high52: number | null;
+  dma50: number | null;
+}
+
+export interface SectorDetailResponse {
+  name: string;
+  index: string;
+  group: string;
+  range: HorizonRange;
+  v: number | null;
+  niftyV: number | null;
+  middle: number | null;
+  inside: {
+    above50: number;
+    nearHigh: number;
+    busy: number;
+    roseWeek: number;
+    n: number;
+  };
+  stocks: SectorStockRow[];
+  news: NewsItem[];
+}
+
+export interface StructureEvent {
+  time: number;
+  type: 'BOS' | 'CHoCH';
+  dir: 'bull' | 'bear';
+  level: number;
+}
+
+export interface SmcZone {
+  t1: number;
+  t2: number;
+  low: number;
+  high: number;
+  dir: 'bull' | 'bear';
+  mitigated?: boolean;
+}
+
+export interface SrZone {
+  low: number;
+  high: number;
+  mid: number;
+  touches: number;
+  score: number;
+  type: 'support' | 'resistance';
+  distAtr: number;
+}
+
+export interface SmcRead {
+  bias: 'bullish' | 'bearish' | 'neutral';
+  price: number;
+  atr: number;
+  rsi: number | null;
+  regime: {
+    volatility: 'low' | 'normal' | 'high';
+    atrPctile: number;
+    trend: 'uptrend' | 'downtrend' | 'range';
+    ema50Slope: number;
+  };
+  lastEvent: StructureEvent | null;
+  recentSwings: { time: number; label: string; price: number }[];
+  zones: SrZone[];
+  sessionLevels: Record<string, { high?: number; low?: number; close?: number; pivot?: number; widthPct?: number }>;
+  events: { time: string; text: string }[];
+  chart: {
+    events: StructureEvent[];
+    obs: SmcZone[];
+    fvgs: SmcZone[];
+    vwap: { time: number; value: number }[];
+  };
+}
+
+export interface SwingTrade {
+  side: 1;
+  tIn: number;
+  pIn: number;
+  stop: number;
+  target: number | null;
+  tOut?: number;
+  pOut?: number;
+  R?: number;
+  pct?: number;
+  days?: number;
+  status: 'SIGNAL' | 'OPEN' | 'CLOSED';
+  mktUp: boolean;
+  rs63: number | null;
+}
+
+export interface SwingSetupState {
+  state: 'SIGNAL' | 'OPEN' | 'FORMING' | 'NONE';
+  close: number;
+  atrPct: number;
+  rs63: number | null;
+  fromHigh: number | null;
+  trend: boolean;
+  tight: boolean;
+  nearHigh: boolean;
+  mktUp: boolean;
+  trigger?: number;
+  stop?: number;
+  target?: number;
+  pIn?: number;
+  riskPct?: number;
+  distPct?: number;
+  volNeed?: number | null;
+}
+
+export interface StockSwingResponse {
+  sym: string;
+  strat: string;
+  exit: string;
+  exitName: string;
+  costPct: number;
+  state: SwingSetupState | null;
+  trades: SwingTrade[];
+  summary: {
+    n: number;
+    win: number | null;
+    avgR: number | null;
+    profitFactor: number | null;
+    avgDays: number | null;
+  };
+  note?: string;
+}
+
+export interface ChartResponse {
+  sym: string;
+  name: string;
+  tf: string;
+  source?: 'upstox' | 'yahoo';
+  ltp: number | null;
+  prev: number | null;
+  pct: number | null;
+  candles: Candle[];
+  smc: SmcRead | null;
+  swing: StockSwingResponse | null;
+}
+
+export interface ResearchNoteResponse {
+  sym: string;
+  name: string;
+  sector: string;
+  industry: string;
+  wiki: {
+    title: string;
+    text: string;
+    url: string;
+  } | null;
+  metrics: {
+    ltp: number | null;
+    pct: number | null;
+    w1: number | null;
+    m1: number | null;
+    m3: number | null;
+    m12: number | null;
+    high52: number | null;
+    low52: number | null;
+    fromHigh52: number | null;
+    dma50: number | null;
+    dma200: number | null;
+    atrPct: number | null;
+    rsi14: number | null;
+    rs63VsNifty: number | null;
+    volRatio: number | null;
+  };
+  score: {
+    total: number;
+    trend: number;
+    momentum: number;
+    risk: number;
+    relativeStrength: number;
+  };
+  strengths: string[];
+  weaknesses: string[];
+  macro: {
+    key: string;
+    label: string;
+    price: number | null;
+    m1Pct: number | null;
+    impact: string;
+  }[];
+  peers: {
+    sym: string;
+    name: string;
+    ltp: number | null;
+    pct: number | null;
+    m1: number | null;
+  }[];
+  news: NewsItem[];
+}
+
+export interface SwingRadarItem {
+  sym: string;
+  name: string;
+  sector: string;
+  state: 'SIGNAL' | 'OPEN' | 'FORMING';
+  close: number;
+  trigger: number;
+  stop: number;
+  target: number;
+  riskPct: number;
+  distPct: number;
+  rs63: number | null;
+  fromHigh: number | null;
+  atrPct: number;
+}
+
+export interface StrategyLeaderboardRow {
+  strat: string;
+  exit: string;
+  exitName: string;
+  trades: number;
+  winRate: number;
+  avgR: number;
+  profitFactor: number;
+  cagr: number;
+  maxDd: number;
+}
+
+export interface SwingLabSummary {
+  updatedAt: string;
+  loading: boolean;
+  scannedCount: number;
+  totalCount: number;
+  costPct: number;
+  mktUp: boolean;
+  niftyClose: number | null;
+  niftySma200: number | null;
+  candidate: {
+    strat: string;
+    exit: string;
+    label: string;
+    rules: string[];
+    cagr: number;
+    niftyCagr: number;
+    maxDd: number;
+    niftyMaxDd: number;
+    sharpe: number;
+    trades: number;
+    winRate: number;
+  };
+  equityCurve: {
+    date: string;
+    system: number;
+    nifty: number;
+    cash: boolean;
+  }[];
+  radar: {
+    signals: SwingRadarItem[];
+    open: SwingRadarItem[];
+    forming: SwingRadarItem[];
+  };
+  leaderboard: StrategyLeaderboardRow[];
+  strategies: string[];
+  exits: { id: string; name: string }[];
+}
+
+export type AlertSide = 'BUY' | 'SELL';
+export type AlertCondition = 'ABOVE' | 'BELOW';
+export type AlertCategory =
+  | 'MOMENTUM'
+  | 'SWING_VCP'
+  | 'OPTION_OI'
+  | 'OPTION_SIGNAL'
+  | 'ORB_VWAP'
+  | 'CUSTOM';
+
+export type AlertInstrumentType = 'EQUITY' | 'INDEX_OPT' | 'STOCK_OPT';
+
+export interface CustomAlertRule {
+  id: string;
+  sym: string;
+  side: AlertSide;
+  condition: AlertCondition;
+  targetPrice: number;
+  note: string;
+  active: boolean;
+  triggeredAt: string | null;
+  createdAt: string;
+}
+
+export interface TriggeredAlert {
+  id: string;
+  sym: string;
+  name: string;
+  sector: string;
+  side: AlertSide;
+  category: AlertCategory;
+  title: string;
+  detail: string;
+  ltp: number;
+  pct: number;
+  fromOpen: number;
+  source: 'upstox' | 'yahoo';
+  time: string;
+  telegramSent: boolean;
+  // Trade & 1-lot tracking metadata for Option Signals and Post-Market Analysis
+  instrumentType?: AlertInstrumentType;
+  contractLabel?: string;
+  optionType?: 'CE' | 'PE';
+  strike?: number;
+  expiry?: string;
+  optionInstrumentKey?: string;
+  underlyingEntry?: number;
+  entryPrice?: number;
+  stopLoss?: number;
+  target1?: number;
+  target2?: number;
+  lotSize?: number;
+  delta?: number;
+}
+
+export interface AlertScannerConfig {
+  autoBuySell: boolean;
+  autoSwing: boolean;
+  autoOptionOi: boolean;
+  autoOptionSignals: boolean;
+  autoOrbVwap: boolean;
+  morningTokenCheck: boolean;
+  morningBrief: boolean;
+  postMarketReport: boolean;
+  thresholdPct: number;
+  telegramEnabled: boolean;
+}
+
+export interface MorningBriefStatus {
+  tokenValid: boolean | null;
+  tokenCheckedAt: string | null;
+  tokenError: string | null;
+  lastTokenPingDate: string | null;
+  lastBriefSentAt: string | null;
+  lastBriefDate: string | null;
+}
+
+export interface AlertsStateResponse {
+  config: AlertScannerConfig;
+  telegram: {
+    configured: boolean;
+    hasToken: boolean;
+    hasChatId: boolean;
+    lastSentAt: string | null;
+    lastError: string | null;
+  };
+  morning: MorningBriefStatus;
+  rules: CustomAlertRule[];
+  alerts: TriggeredAlert[];
+  lastScanAt: string | null;
+  marketStatus: 'open' | 'pre-open' | 'closed';
+}
+
+export interface OptionSignalItem {
+  id: string;
+  sym: string;
+  name: string;
+  sector: string;
+  segment: 'INDEX' | 'STOCK';
+  action: AlertSide; // BUY or SELL option
+  optionType: 'CE' | 'PE';
+  strike: number;
+  expiry: string;
+  contractLabel: string; // e.g. "NIFTY 24500 CE"
+  instrumentKey?: string;
+  spot: number;
+  spotPct: number;
+  fromOpen: number;
+  entryPrice: number;
+  stopLoss: number;
+  target1: number;
+  target2: number;
+  lotSize: number;
+  oneLotCapital: number;
+  oneLotMaxRisk: number;
+  oneLotTarget1Profit: number;
+  oneLotTarget2Profit: number;
+  riskReward: string;
+  iv: number | null;
+  delta: number | null;
+  pcr: number | null;
+  buildup: OptionBuildup;
+  conviction: 'HIGH' | 'MEDIUM';
+  score: number;
+  rationale: string;
+  priceSource: 'upstox_live' | 'estimated';
+  updatedAt: string;
+}
+
+export interface OptionSignalsResponse {
+  updatedAt: string;
+  marketStatus: 'open' | 'pre-open' | 'closed';
+  source: 'upstox' | 'yahoo';
+  liveChainActive: boolean;
+  counts: {
+    total: number;
+    index: number;
+    stock: number;
+    buy: number;
+    sell: number;
+  };
+  signals: OptionSignalItem[];
+}
+
+export type PostMarketOutcome = 'TARGET_2' | 'TARGET_1' | 'PROFIT' | 'SL_HIT' | 'LOSS' | 'FLAT';
+
+export interface PostMarketTradeAudit {
+  alertId: string;
+  time: string;
+  dateIst: string;
+  sym: string;
+  name: string;
+  sector: string;
+  category: AlertCategory;
+  instrumentType: AlertInstrumentType;
+  contractLabel: string;
+  side: AlertSide;
+  optionType?: 'CE' | 'PE';
+  strike?: number;
+  lotSize: number;
+  entryPrice: number;
+  stopLoss: number;
+  target1: number;
+  target2: number;
+  currentPrice: number;
+  dayHigh: number | null;
+  dayLow: number | null;
+  exitPrice: number;
+  pointsMove: number;
+  pctMove: number;
+  oneLotCapital: number;
+  oneLotPnl: number;
+  oneLotRoiPct: number;
+  outcome: PostMarketOutcome;
+  outcomeLabel: string;
+  verdictNote: string;
+  priceMode: 'live_quote' | 'delta_estimated';
+  title: string;
+}
+
+export interface PostMarketCategorySummary {
+  key: string;
+  label: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  netPnl: number;
+}
+
+export interface PostMarketAnalysisResponse {
+  analyzedAt: string;
+  sessionDate: string;
+  marketStatus: 'open' | 'pre-open' | 'closed';
+  source: 'upstox' | 'yahoo';
+  summary: {
+    totalAlerts: number;
+    winners: number;
+    losers: number;
+    flat: number;
+    targetsHit: number;
+    slHit: number;
+    winRate: number;
+    totalOneLotPnl: number;
+    grossProfit: number;
+    grossLoss: number;
+    profitFactor: number | null;
+    avgPnlPerTrade: number;
+    bestTrade: { label: string; pnl: number; pct: number } | null;
+    worstTrade: { label: string; pnl: number; pct: number } | null;
+  };
+  byCategory: PostMarketCategorySummary[];
+  trades: PostMarketTradeAudit[];
+  lastReportSentAt: string | null;
+}
+
+export type OptionBuildup = 'Long Buildup' | 'Short Buildup' | 'Short Covering' | 'Long Unwinding' | 'Neutral';
+
+export interface OptionLegData {
+  instrumentKey: string;
+  ltp: number;
+  closePrice: number;
+  chg: number;
+  chgPct: number;
+  oi: number;
+  prevOi: number;
+  oiChg: number;
+  oiChgPct: number;
+  volume: number;
+  bidPrice: number;
+  askPrice: number;
+  iv: number;
+  delta: number;
+  theta: number;
+  gamma: number;
+  vega: number;
+  pop: number;
+  buildup: OptionBuildup;
+}
+
+export interface OptionStrikeRow {
+  strike: number;
+  pcr: number | null;
+  isAtm: boolean;
+  call: OptionLegData;
+  put: OptionLegData;
+}
+
+export interface OptionUnderlyingItem {
+  sym: string;
+  name: string;
+  type: 'index' | 'stock';
+  sector?: string;
+  lotSize: number;
+}
+
+export interface OptionChainResponse {
+  sym: string;
+  instrumentKey: string;
+  expiry: string;
+  expiries: string[];
+  updatedAt: string;
+  marketStatus: 'open' | 'pre-open' | 'closed';
+  spot: number;
+  atmStrike: number;
+  strikeStep: number;
+  lotSize: number;
+  summary: {
+    totalCallOi: number;
+    totalPutOi: number;
+    totalCallOiChg: number;
+    totalPutOiChg: number;
+    pcrOi: number | null;
+    pcrOiChg: number | null;
+    maxPain: number | null;
+    maxCallOiStrike: number | null;
+    maxCallOi: number;
+    maxPutOiStrike: number | null;
+    maxPutOi: number;
+    topCallAddStrike: number | null;
+    topCallAddOi: number;
+    topPutAddStrike: number | null;
+    topPutAddOi: number;
+    atmStraddle: number | null;
+    expectedLow: number | null;
+    expectedHigh: number | null;
+    bias: 'Bullish' | 'Mildly Bullish' | 'Neutral' | 'Mildly Bearish' | 'Bearish';
+    biasReason: string;
+  };
+  rows: OptionStrikeRow[];
+}
+
+export type OrbSignalType = 'ORB_UP' | 'ORB_DOWN' | 'VWAP_UP' | 'VWAP_DOWN' | 'VOL_SPIKE';
+
+export interface OrbSignalItem {
+  sym: string;
+  name: string;
+  sector: string;
+  side: AlertSide;
+  signal: OrbSignalType;
+  signalLabel: string;
+  highConviction: boolean;
+  ltp: number;
+  pct: number;
+  fromOpen: number;
+  orbHigh: number;
+  orbLow: number;
+  orbBreakPct: number;
+  vwap: number;
+  vwapDistPct: number;
+  vwapCross: 'above' | 'below' | null;
+  volSpike: number;
+  volume: number;
+  sessionDate: string;
+}
+
+export interface OrbScanResponse {
+  updatedAt: string;
+  marketStatus: 'open' | 'pre-open' | 'closed';
+  source: 'upstox' | 'yahoo';
+  scannedCount: number;
+  counts: {
+    orbUp: number;
+    orbDown: number;
+    vwapCross: number;
+    volSpike: number;
+  };
+  signals: OrbSignalItem[];
+}
+
+export type GlobalCueGroup = 'india' | 'us' | 'asia' | 'macro';
+export type ImpactSentiment = 'positive' | 'negative' | 'neutral';
+
+export interface GlobalCueItem {
+  key: string;
+  label: string;
+  group: GlobalCueGroup;
+  price: number | null;
+  prev: number | null;
+  chg: number | null;
+  pct: number | null;
+  unit?: string;
+  indiaImpact: string;
+  impactTone: ImpactSentiment;
+  updatedLabel?: string;
+}
+
+export interface GiftNiftySnapshot {
+  price: number | null;
+  prevClose: number | null;
+  change: number | null;
+  pct: number | null;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  niftySpot: number | null;
+  impliedGapPts: number | null;
+  impliedGapPct: number | null;
+  lastUpdated: string | null;
+}
+
+export interface FiiDiiDayRow {
+  date: string;
+  label: string;
+  fiiCash: number;
+  diiCash: number;
+  netCash: number;
+  fiiIdxFut: number | null;
+  fiiIdxOpt: number | null;
+  fiiStkFut: number | null;
+  niftyClose: number | null;
+  niftyPct: number | null;
+}
+
+export interface MarketRegimeCriterion {
+  id: string;
+  label: string;
+  value: string;
+  status: 'bullish' | 'neutral' | 'caution';
+  note: string;
+}
+
+export type NewsCategoryFilter = 'ALL' | 'POLICY' | 'EARNINGS' | 'GLOBAL' | 'MARKETS';
+
+export interface ImpactNewsItem {
+  title: string;
+  source: string;
+  link: string;
+  time: string;
+  category: Exclude<NewsCategoryFilter, 'ALL'>;
+  sectors: string[];
+  sentiment: ImpactSentiment;
+}
+
+export interface MarketCalendarEvent {
+  id: string;
+  date: string;
+  dateLabel: string;
+  daysAway: number;
+  title: string;
+  category: 'EXPIRY' | 'RBI' | 'US_MACRO' | 'INDIA_MACRO';
+  impact: 'HIGH' | 'MEDIUM';
+  detail: string;
+}
+
+export interface MarketPulseResponse {
+  updatedAt: string;
+  marketStatus: 'open' | 'pre-open' | 'closed';
+  giftNifty: GiftNiftySnapshot;
+  indiaVix: {
+    value: number | null;
+    prev: number | null;
+    chg: number | null;
+    pct: number | null;
+    zone: 'CALM' | 'NORMAL' | 'ELEVATED' | 'FEAR';
+    guidance: string;
+  };
+  globalCues: GlobalCueItem[];
+  fiiDii: {
+    updatedLabel: string | null;
+    latest: FiiDiiDayRow | null;
+    fiveDayFiiCash: number;
+    fiveDayDiiCash: number;
+    fiveDayNetCash: number;
+    rows: FiiDiiDayRow[];
+  };
+  regime: {
+    verdict: 'RISK_ON' | 'SELECTIVE' | 'DEFENSIVE';
+    label: string;
+    score: number;
+    maxScore: number;
+    summary: string;
+    sizingTip: string;
+    criteria: MarketRegimeCriterion[];
+  };
+  news: ImpactNewsItem[];
+  calendar: MarketCalendarEvent[];
+}
+
+
+
+

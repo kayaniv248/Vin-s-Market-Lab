@@ -1,0 +1,8 @@
+{
+  "name": "Vin's Market",
+  "description": "Easily upload and manage your workshop feedback files and project zip folders in one centralized hub.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

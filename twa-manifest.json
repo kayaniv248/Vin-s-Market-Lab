@@ -1,0 +1,58 @@
+{
+  "packageId": "com.vinsmarket.app",
+  "host": "YOUR_PUBLISHED_HTTPS_DOMAIN",
+  "name": "Vin's Market",
+  "launcherName": "Vin's Market",
+  "display": "standalone",
+  "themeColor": "#FFFFFF",
+  "themeColorDark": "#141A26",
+  "navigationColor": "#FFFFFF",
+  "navigationColorDark": "#141A26",
+  "navigationDividerColor": "#D9DEE6",
+  "navigationDividerColorDark": "#141A26",
+  "backgroundColor": "#EDF0F3",
+  "enableNotifications": true,
+  "startUrl": "/",
+  "iconUrl": "https://YOUR_PUBLISHED_HTTPS_DOMAIN/pwa-512x512.png",
+  "maskableIconUrl": "https://YOUR_PUBLISHED_HTTPS_DOMAIN/pwa-maskable-512x512.png",
+  "splashScreenFadeOutDuration": 300,
+  "signingKey": {
+    "path": "./android.keystore",
+    "alias": "vinsmarket-upload"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "shortcuts": [
+    {
+      "name": "Smart Money Flow",
+      "shortName": "Smart Money",
+      "url": "https://YOUR_PUBLISHED_HTTPS_DOMAIN/?tab=smart",
+      "chosenIconUrl": "https://YOUR_PUBLISHED_HTTPS_DOMAIN/pwa-192x192.png"
+    },
+    {
+      "name": "Option Chain",
+      "shortName": "Options",
+      "url": "https://YOUR_PUBLISHED_HTTPS_DOMAIN/?tab=options",
+      "chosenIconUrl": "https://YOUR_PUBLISHED_HTTPS_DOMAIN/pwa-192x192.png"
+    },
+    {
+      "name": "Live Alerts",
+      "shortName": "Alerts",
+      "url": "https://YOUR_PUBLISHED_HTTPS_DOMAIN/?tab=alerts",
+      "chosenIconUrl": "https://YOUR_PUBLISHED_HTTPS_DOMAIN/pwa-192x192.png"
+    }
+  ],
+  "generatorApp": "bubblewrap-cli",
+  "webManifestUrl": "https://YOUR_PUBLISHED_HTTPS_DOMAIN/manifest.webmanifest",
+  "fallbackType": "customtabs",
+  "features": {},
+  "alphaDependencies": {
+    "enabled": false
+  },
+  "enableSiteSettingsShortcut": true,
+  "isChromeOSOnly": false,
+  "isMetaQuest": false,
+  "minSdkVersion": 21,
+  "orientation": "default",
+  "fingerprints": []
+}

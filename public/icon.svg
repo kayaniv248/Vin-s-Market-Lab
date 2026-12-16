@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#141a26" />
+  <rect x="36" y="36" width="440" height="440" rx="84" fill="none" stroke="#263147" stroke-width="4" />
+  <!-- Candlestick bars -->
+  <line x1="144" y1="212" x2="144" y2="366" stroke="#64748b" stroke-width="14" stroke-linecap="round" />
+  <rect x="120" y="258" width="48" height="74" rx="10" fill="#ef4444" />
+
+  <line x1="256" y1="158" x2="256" y2="352" stroke="#94a3b8" stroke-width="14" stroke-linecap="round" />
+  <rect x="232" y="198" width="48" height="114" rx="10" fill="#22c55e" />
+
+  <line x1="368" y1="112" x2="368" y2="310" stroke="#a7f3d0" stroke-width="14" stroke-linecap="round" />
+  <rect x="344" y="142" width="48" height="122" rx="10" fill="#1b8a4b" />
+
+  <!-- Subtle breakout trendline -->
+  <path d="M112 372 L228 308 L302 252 L404 128" fill="none" stroke="#ffffff" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" />
+  <circle cx="404" cy="128" r="14" fill="#22c55e" stroke="#ffffff" stroke-width="6" />
+</svg>
