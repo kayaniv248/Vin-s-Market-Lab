@@ -7,7 +7,7 @@ import type {
   StockTick,
 } from '../src/types/market.ts';
 import { fetchCandles, getMarketStatus, getSmartMoneySnapshot } from './dataService.ts';
-import { fetchUpstoxIntradayCandles, isUpstoxConfigured } from './upstox.ts';
+import { fetchActiveBrokerIntradayCandles, isActiveBrokerRealtime } from './brokers.ts';
 
 interface ScanCache {
   ts: number;
@@ -17,6 +17,10 @@ interface ScanCache {
 const SCAN_TTL_MS = 45 * 1000;
 let scanCache: ScanCache | null = null;
 let scanInflight: Promise<OrbScanResponse> | null = null;
+
+export function clearOrbScanCache() {
+  scanCache = null;
+}
 
 function r2(n: number): number {
   return Math.round(n * 100) / 100;
@@ -34,9 +38,9 @@ function getLatestSessionBars(candles: Candle[]): { sessionDate: string; bars: C
 }
 
 async function fetchSession5mBars(sym: string): Promise<Candle[]> {
-  if (isUpstoxConfigured()) {
-    const up = await fetchUpstoxIntradayCandles(sym, '5m');
-    if (up && up.length >= 4) return up;
+  if (isActiveBrokerRealtime()) {
+    const brokerBars = await fetchActiveBrokerIntradayCandles(sym, '5m');
+    if (brokerBars && brokerBars.length >= 4) return brokerBars;
   }
   // Fallback to Yahoo 5m history (also keeps latest session visible after market close)
   const { candles } = await fetchCandles(sym, '5m');

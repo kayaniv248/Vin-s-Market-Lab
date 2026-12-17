@@ -1,3 +1,5 @@
+import type { BrokerId } from '../types/market';
+
 export function fmtInr(v: number | null | undefined, digits = 2): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—';
   return `₹${v.toLocaleString('en-IN', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
@@ -47,3 +49,21 @@ export function moveTone(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v) || Math.abs(v) < 0.005) return 'text-[#6b7385]';
   return v > 0 ? 'text-[#1b8a4b]' : 'text-[#c93348]';
 }
+
+export function brokerDisplayName(source: BrokerId | string | undefined | null): string {
+  switch (source) {
+    case 'upstox':
+      return 'Upstox';
+    case 'zerodha':
+      return 'Zerodha Kite';
+    case 'dhan':
+      return 'DhanHQ';
+    case 'angelone':
+      return 'Angel One SmartAPI';
+    case 'fyers':
+      return 'Fyers v3';
+    default:
+      return 'Yahoo Finance';
+  }
+}
+

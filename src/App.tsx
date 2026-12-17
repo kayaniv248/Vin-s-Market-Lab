@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Activity, Bell, Globe, Layers, LayoutGrid, RefreshCw, Search, TrendingUp, X } from 'lucide-react';
-import type { AlertsStateResponse, SmartMoneySnapshot, TriggeredAlert } from './types/market';
+import { Activity, Bell, Globe, Layers, LayoutGrid, RefreshCw, Search, Settings, TrendingUp, X } from 'lucide-react';
+import type { AlertsStateResponse, SettingsStateResponse, SmartMoneySnapshot, TriggeredAlert } from './types/market';
 import { SmartMoneyView } from './components/SmartMoneyView';
 import { MarketPulseView } from './components/MarketPulseView';
 import { SectorMapView } from './components/SectorMapView';
 import { OptionChainView } from './components/OptionChainView';
 import { SwingLabView } from './components/SwingLabView';
 import { AlertsView } from './components/AlertsView';
+import { SettingsView } from './components/SettingsView';
 import { StockDetailModal } from './components/StockDetailModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { fmtInr, fmtPct, moveTone } from './utils/format';
 import { playAlertChime } from './utils/sound';
 
-type Tab = 'smart' | 'pulse' | 'sector' | 'options' | 'lab' | 'alerts';
+type Tab = 'smart' | 'pulse' | 'sector' | 'options' | 'lab' | 'alerts' | 'settings';
 
 interface SearchResult {
   type: 'sector' | 'stock' | 'index';
@@ -23,7 +24,7 @@ interface SearchResult {
   pct?: number | null;
 }
 
-const VALID_TABS: readonly Tab[] = ['smart', 'pulse', 'sector', 'options', 'lab', 'alerts'];
+const VALID_TABS: readonly Tab[] = ['smart', 'pulse', 'sector', 'options', 'lab', 'alerts', 'settings'];
 
 function getInitialTab(): Tab {
   if (typeof window === 'undefined') return 'smart';
@@ -33,6 +34,7 @@ function getInitialTab(): Tab {
 
 export default function App() {
   const [tab, setTab] = useState<Tab>(getInitialTab);
+  const [settingsSection, setSettingsSection] = useState<'broker' | 'telegram'>('broker');
   const [smData, setSmData] = useState<SmartMoneySnapshot | null>(null);
   const [smLoading, setSmLoading] = useState(true);
   const [smError, setSmError] = useState<string | null>(null);
@@ -53,10 +55,31 @@ export default function App() {
 
   // Alerts & in-app toast state
   const [alertsState, setAlertsState] = useState<AlertsStateResponse | null>(null);
-  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [refreshSec, setRefreshSec] = useState<number>(5);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('vins_alert_sound');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
   const [toasts, setToasts] = useState<TriggeredAlert[]>([]);
   const seenAlertIdsRef = useRef<Set<string>>(new Set());
   const alertsBootedRef = useRef(false);
+
+  const toggleSound = useCallback(() => {
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('vins_alert_sound', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      if (next) playAlertChime('BUY');
+      return next;
+    });
+  }, []);
 
   const loadSmartMoney = useCallback(() => {
     setSmLoading(true);
@@ -118,10 +141,10 @@ export default function App() {
   }, [loadAlerts]);
 
   useEffect(() => {
-    const ms = smData?.source === 'upstox' ? 5000 : 15000;
+    const ms = smData?.source && smData.source !== 'yahoo' ? refreshSec * 1000 : 15000;
     const id = window.setInterval(loadSmartMoney, ms);
     return () => window.clearInterval(id);
-  }, [loadSmartMoney, smData?.source]);
+  }, [loadSmartMoney, smData?.source, refreshSec]);
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -184,6 +207,7 @@ export default function App() {
               ['options', 'Options'],
               ['lab', 'Swing Lab'],
               ['alerts', alertsState?.alerts?.length ? `Alerts (${alertsState.alerts.length})` : 'Alerts'],
+              ['settings', 'Settings'],
             ] as const).map(([id, label]) => {
               const active = tab === id;
               return (
@@ -263,7 +287,9 @@ export default function App() {
           />
         )}
 
-        {tab === 'pulse' && <MarketPulseView onOpenOptions={() => setTab('options')} />}
+        {tab === 'pulse' && (
+          <MarketPulseView onOpenOptions={() => setTab('options')} onSelectSymbol={openSymbol} />
+        )}
 
         {tab === 'sector' && <SectorMapView onSelectSymbol={openSymbol} />}
 
@@ -276,12 +302,29 @@ export default function App() {
             alertsState={alertsState}
             smData={smData}
             soundEnabled={soundEnabled}
-            onToggleSound={() => setSoundEnabled((s) => !s)}
             onStateChange={(next) => {
               next.alerts.forEach((a) => seenAlertIdsRef.current.add(a.id));
               setAlertsState(next);
             }}
             onSelectSymbol={openSymbol}
+          />
+        )}
+
+        {tab === 'settings' && (
+          <SettingsView
+            initialSection={settingsSection}
+            onSectionChange={setSettingsSection}
+            soundEnabled={soundEnabled}
+            onToggleSound={toggleSound}
+            onSettingsApplied={(nextSettings: SettingsStateResponse) => {
+              setRefreshSec(nextSettings.config.quoteRefreshSec);
+              loadSmartMoney();
+              loadAlerts();
+            }}
+            onAlertsStateChange={(next) => {
+              next.alerts.forEach((a) => seenAlertIdsRef.current.add(a.id));
+              setAlertsState(next);
+            }}
           />
         )}
       </main>
@@ -394,7 +437,7 @@ export default function App() {
         aria-label="Mobile navigation"
         className="fixed inset-x-0 bottom-0 z-30 border-t border-[#d9dee6] bg-white pb-[env(safe-area-inset-bottom)] md:hidden"
       >
-        <div className="grid grid-cols-6">
+        <div className="grid grid-cols-7">
           {([
             ['smart', 'Smart', Activity],
             ['pulse', 'Pulse', Globe],
@@ -402,6 +445,7 @@ export default function App() {
             ['options', 'Options', Layers],
             ['lab', 'Swing', TrendingUp],
             ['alerts', 'Alerts', Bell],
+            ['settings', 'Settings', Settings],
           ] as const).map(([id, label, Icon]) => {
             const active = tab === id;
             const alertCount = id === 'alerts' ? alertsState?.alerts?.length || 0 : 0;

@@ -3,8 +3,9 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import type { HorizonRange } from './src/types/market.ts';
+import type { BrokerId, HorizonRange, SettingsStateResponse, TelegramTestResult } from './src/types/market.ts';
 import {
+  clearMarketQuoteCaches,
   getChartLiveTick,
   getMarketStatus,
   getResearchNote,
@@ -16,6 +17,15 @@ import {
   searchMarket,
 } from './server/dataService.ts';
 import { getUpstoxStatus } from './server/upstox.ts';
+import { getAllBrokerRuntimeStatus, testBrokerConnection } from './server/brokers.ts';
+import {
+  BROKER_DEFINITIONS,
+  VALID_BROKERS,
+  buildBrokerCatalog,
+  getAppSettings,
+  resolveEffectiveBroker,
+  updateAppSettings,
+} from './server/settings.ts';
 import { YAHOO_INDICES } from './server/universe.ts';
 import {
   addCustomAlertRule,
@@ -23,17 +33,23 @@ import {
   deleteCustomAlertRule,
   getAlertsState,
   getPostMarketAudit,
+  getTelegramBotUsername,
+  probeTelegramBot,
   runAlertScan,
   sendTestTelegramAlert,
   startAlertScanner,
   triggerMorningTokenCheck,
   triggerOpeningBellBrief,
   triggerPostMarketTelegramReport,
+  triggerPreMarketBattlePlanTelegram,
   updateAlertConfig,
 } from './server/alerts.ts';
+import { verifyUpstoxTokenHealth } from './server/morningBrief.ts';
 import { getOptionChain, searchOptionUnderlyings } from './server/options.ts';
 import { getOptionBuySellSignals } from './server/optionSignals.ts';
-import { getOrbBreakoutScan } from './server/orb.ts';
+import { getOptionStraddlePulse } from './server/straddle.ts';
+import { clearOrbScanCache, getOrbBreakoutScan } from './server/orb.ts';
+import { getPreMarketBattlePlan } from './server/premarket.ts';
 import { getMarketPulse } from './server/pulse.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -160,17 +176,140 @@ async function startServer() {
     res.send(PRIVACY_POLICY_HTML);
   });
 
+  function buildSettingsState(): SettingsStateResponse {
+    const config = getAppSettings();
+    const effective = resolveEffectiveBroker();
+    const alertsState = getAlertsState();
+    return {
+      config,
+      effectiveBroker: effective,
+      effectiveBrokerName: BROKER_DEFINITIONS[effective].name,
+      brokers: buildBrokerCatalog(getAllBrokerRuntimeStatus()),
+      telegram: {
+        ...alertsState.telegram,
+        enabled: alertsState.config.telegramEnabled,
+        botUsername: getTelegramBotUsername(),
+      },
+      alertsConfig: alertsState.config,
+      morning: alertsState.morning,
+      marketStatus: alertsState.marketStatus,
+    };
+  }
+
   // Health & feed status (never exposes any secret token)
   app.get('/api/status', (_req, res) => {
     const up = getUpstoxStatus();
+    const effective = resolveEffectiveBroker();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       marketStatus: getMarketStatus(),
-      feedSource: up.configured ? 'upstox' : 'yahoo',
+      feedSource: effective,
+      effectiveBrokerName: BROKER_DEFINITIONS[effective].name,
+      activeBroker: getAppSettings().activeBroker,
       upstox: up,
       time: new Date().toISOString(),
     });
+  });
+
+  // Settings: Broker API & Telegram API configuration (never exposes raw secrets)
+  app.get('/api/settings', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildSettingsState());
+  });
+
+  app.patch('/api/settings', (req, res) => {
+    const body = req.body || {};
+    const prevBroker = getAppSettings().activeBroker;
+
+    let nextBroker: BrokerId | undefined;
+    if (body.activeBroker !== undefined) {
+      const candidate = String(body.activeBroker).trim() as BrokerId;
+      if (!VALID_BROKERS.includes(candidate)) {
+        return res.status(400).json({ error: 'Unsupported broker provider selected.' });
+      }
+      nextBroker = candidate;
+    }
+
+    let nextRefresh: 3 | 5 | 10 | undefined;
+    if (body.quoteRefreshSec !== undefined) {
+      const r = Number(body.quoteRefreshSec);
+      if (r === 3 || r === 5 || r === 10) {
+        nextRefresh = r;
+      } else {
+        return res.status(400).json({ error: 'Quote refresh interval must be 3, 5, or 10 seconds.' });
+      }
+    }
+
+    const updated = updateAppSettings({
+      activeBroker: nextBroker,
+      fallbackToYahoo: typeof body.fallbackToYahoo === 'boolean' ? body.fallbackToYahoo : undefined,
+      quoteRefreshSec: nextRefresh,
+    });
+
+    if (nextBroker && nextBroker !== prevBroker) {
+      clearMarketQuoteCaches();
+      clearOrbScanCache();
+      verifyUpstoxTokenHealth().catch(() => {});
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, config: updated, state: buildSettingsState() });
+  });
+
+  app.post('/api/settings/broker/test', async (req, res) => {
+    const rawBroker = req.body?.broker;
+    let target: BrokerId = getAppSettings().activeBroker;
+    if (rawBroker !== undefined) {
+      const candidate = String(rawBroker).trim() as BrokerId;
+      if (!VALID_BROKERS.includes(candidate)) {
+        return res.status(400).json({ error: 'Unsupported broker provider.' });
+      }
+      target = candidate;
+    }
+    try {
+      const result = await testBrokerConnection(target);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ result, state: buildSettingsState() });
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Broker connection test failed' });
+    }
+  });
+
+  app.post('/api/settings/telegram/test', async (req, res) => {
+    const mode = req.body?.mode === 'probe' ? 'probe' : 'send';
+    const checkedAt = new Date().toISOString();
+    try {
+      if (mode === 'probe') {
+        const probe = await probeTelegramBot();
+        const result: TelegramTestResult = {
+          ok: probe.ok,
+          botUsername: probe.botUsername,
+          botName: probe.botName,
+          message: probe.ok
+            ? `Bot verified: ${probe.botName || 'Telegram Bot'}${probe.botUsername ? ` (${probe.botUsername})` : ''}`
+            : probe.error || 'Could not reach Telegram bot.',
+          checkedAt,
+        };
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(probe.ok ? 200 : 400).json({ result, state: buildSettingsState(), alertsState: getAlertsState() });
+      }
+
+      const sent = await sendTestTelegramAlert();
+      const result: TelegramTestResult = {
+        ok: sent.ok,
+        botUsername: sent.botUsername,
+        botName: sent.botName,
+        message: sent.ok
+          ? `Test message delivered${sent.botUsername ? ` via ${sent.botUsername}` : ''} to your Telegram chat.`
+          : sent.error || 'Telegram test message failed.',
+        checkedAt,
+      };
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(sent.ok ? 200 : 400).json({ result, state: buildSettingsState(), alertsState: getAlertsState() });
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Telegram verification failed' });
+    }
   });
 
   // Smart Money live F&O tape + replay frames
@@ -308,6 +447,21 @@ async function startServer() {
     }
   });
 
+  // ATM Straddle Decay & Live Strike ΔOI Pulse
+  app.get('/api/options/straddle', async (req, res) => {
+    const sym = cleanSym(req.query.sym, 'NIFTY');
+    if (!sym) return res.status(400).json({ error: 'Invalid underlying symbol' });
+    const rawExpiry = req.query.expiry ? String(req.query.expiry).trim() : undefined;
+    const expiry = rawExpiry && /^\d{4}-\d{2}-\d{2}$/.test(rawExpiry) ? rawExpiry : undefined;
+    try {
+      const data = await getOptionStraddlePulse(sym, expiry);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(data);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to load ATM Straddle pulse' });
+    }
+  });
+
   // Index Option & Stock Option BUY/SELL Suggestions
   app.get('/api/options/signals', async (req, res) => {
     const force = req.query.refresh === '1';
@@ -341,6 +495,27 @@ async function startServer() {
       res.json(data);
     } catch (err: any) {
       res.status(502).json({ error: err?.message || 'Failed to load Market Pulse' });
+    }
+  });
+
+  // 8:55 AM Pre-Market Battle Plan
+  app.get('/api/premarket', async (req, res) => {
+    const force = req.query.refresh === '1';
+    try {
+      const data = await getPreMarketBattlePlan(force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(data);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to load Pre-Market Battle Plan' });
+    }
+  });
+
+  app.post('/api/premarket/send-telegram', async (_req, res) => {
+    try {
+      const result = await triggerPreMarketBattlePlanTelegram();
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to send Pre-Market Battle Plan' });
     }
   });
 

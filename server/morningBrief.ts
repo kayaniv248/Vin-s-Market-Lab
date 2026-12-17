@@ -1,8 +1,9 @@
 import type { MorningBriefStatus } from '../src/types/market.ts';
+import { testBrokerConnection } from './brokers.ts';
 import { getSmartMoneySnapshot } from './dataService.ts';
 import { getOptionChain } from './options.ts';
 import { getMarketPulse } from './pulse.ts';
-import { getUpstoxToken } from './upstox.ts';
+import { BROKER_DEFINITIONS, getAppSettings } from './settings.ts';
 
 const state: MorningBriefStatus = {
   tokenValid: null,
@@ -47,51 +48,17 @@ export async function verifyUpstoxTokenHealth(): Promise<{
   error: string | null;
   checkedAt: string;
 }> {
-  const token = getUpstoxToken();
-  const checkedAt = new Date().toISOString();
-
-  if (!token) {
-    state.tokenValid = false;
-    state.tokenCheckedAt = checkedAt;
-    state.tokenError = 'UPSTOX_ACCESS_TOKEN is not set in Settings → Secrets.';
-    return { configured: false, valid: false, error: state.tokenError, checkedAt };
-  }
-
-  try {
-    // Lightweight authenticated Upstox v2 market-quote LTP probe (works for both standard & analytics tokens)
-    const res = await fetch(
-      'https://api.upstox.com/v2/market-quote/ltp?instrument_key=NSE_INDEX%7CNifty%2050',
-      {
-        headers: {
-          Accept: 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        signal: AbortSignal.timeout(8000),
-      }
-    );
-
-    if (res.ok) {
-      state.tokenValid = true;
-      state.tokenCheckedAt = checkedAt;
-      state.tokenError = null;
-      return { configured: true, valid: true, error: null, checkedAt };
-    }
-
-    const errMsg =
-      res.status === 401
-        ? 'Upstox token expired or invalid (HTTP 401). Generate a new daily token and update UPSTOX_ACCESS_TOKEN.'
-        : `Upstox token check returned HTTP ${res.status}.`;
-    state.tokenValid = false;
-    state.tokenCheckedAt = checkedAt;
-    state.tokenError = errMsg;
-    return { configured: true, valid: false, error: errMsg, checkedAt };
-  } catch (err: any) {
-    const errMsg = `Upstox health check failed: ${err?.message || 'network timeout'}`;
-    state.tokenValid = false;
-    state.tokenCheckedAt = checkedAt;
-    state.tokenError = errMsg;
-    return { configured: true, valid: false, error: errMsg, checkedAt };
-  }
+  const settings = getAppSettings();
+  const res = await testBrokerConnection(settings.activeBroker);
+  state.tokenValid = res.ok;
+  state.tokenCheckedAt = res.checkedAt;
+  state.tokenError = res.ok ? null : res.message;
+  return {
+    configured: res.configured,
+    valid: res.ok,
+    error: state.tokenError,
+    checkedAt: res.checkedAt,
+  };
 }
 
 export async function runTokenCheckAndNotify(
@@ -103,6 +70,8 @@ export async function runTokenCheckAndNotify(
   telegramSent: boolean;
   telegramError?: string;
 }> {
+  const settings = getAppSettings();
+  const brokerDef = BROKER_DEFINITIONS[settings.activeBroker];
   const health = await verifyUpstoxTokenHealth();
   const { dateStr, timeLabel } = getIstParts();
 
@@ -114,16 +83,19 @@ export async function runTokenCheckAndNotify(
     };
   }
 
+  const requiredEnvText = brokerDef.envSpec.map((e) => `<code>${e.envKey}</code>`).join(', ');
   const html = health.valid
     ? [
-        `<b>✅ Vin's Market · 9:00 AM Upstox Check OK</b>`,
-        `Your Upstox real-time feed is <b>active &amp; authenticated</b> for today's NSE session.`,
-        `Live quotes, 15m ORB/VWAP scanner, and NIFTY/BANKNIFTY Option Chain are ready · ${timeLabel}`,
+        `<b>✅ Vin's Market · 9:00 AM ${escapeHtml(brokerDef.name)} Check OK</b>`,
+        `Your <b>${escapeHtml(brokerDef.name)}</b> feed is <b>active &amp; authenticated</b> for today's NSE session.`,
+        `Live quotes and scanners are ready · ${timeLabel}`,
       ].join('\n')
     : [
-        `<b>⚠️ Vin's Market · Upstox Token Expired</b>`,
-        escapeHtml(health.error || 'Upstox access token needs refreshing before 9:15 AM IST.'),
-        `Open AI Studio → <b>Settings → Secrets</b> → update <code>UPSTOX_ACCESS_TOKEN</code> for real-time feed &amp; Option Chain · ${timeLabel}`,
+        `<b>⚠️ Vin's Market · ${escapeHtml(brokerDef.name)} Token Issue</b>`,
+        escapeHtml(health.error || `${brokerDef.name} token needs refreshing before 9:15 AM IST.`),
+        requiredEnvText
+          ? `Open <b>Settings → Secrets</b> and update ${requiredEnvText} · ${timeLabel}`
+          : `Check Broker API configuration in Settings · ${timeLabel}`,
       ].join('\n');
 
   const sent = await sendTelegram(html);
@@ -159,6 +131,8 @@ export async function sendOpeningBellBrief(
   const leadSectors = sm.groups.slice(0, 3);
   const weakSectors = [...sm.groups].reverse().slice(0, 2);
 
+  const feedLabel = `${BROKER_DEFINITIONS[sm.source]?.name || 'Market'} Live`;
+
   const lines: string[] = [
     `<b>🔔 Vin's Market · Opening Bell Brief (${escapeHtml(dateStr)} · ${timeLabel})</b>`,
     '',
@@ -169,7 +143,7 @@ export async function sendOpeningBellBrief(
   if (bnf) lines.push(`• BANKNIFTY: <b>${fmtNum(bnf.ltp)}</b> (${fmtSignedPct(bnf.pct)})`);
   if (sensex) lines.push(`• SENSEX: <b>${fmtNum(sensex.ltp)}</b> (${fmtSignedPct(sensex.pct)})`);
   lines.push(
-    `• Breadth: 🟢 ${sm.breadth.advances} Up / 🔴 ${sm.breadth.declines} Down (${sm.source === 'upstox' ? 'Upstox Live' : 'Yahoo'})`
+    `• Breadth: 🟢 ${sm.breadth.advances} Up / 🔴 ${sm.breadth.declines} Down (${escapeHtml(feedLabel)})`
   );
 
   if (pulse) {

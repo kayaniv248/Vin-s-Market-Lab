@@ -26,6 +26,13 @@ import {
   sendOpeningBellBrief,
   startMorningScheduler,
 } from './morningBrief.ts';
+import { buildPreMarketTelegramHtml, getPreMarketBattlePlan } from './premarket.ts';
+import {
+  BROKER_DEFINITIONS,
+  getAppSettings,
+  getPersistedAlertOverrides,
+  savePersistedAlertConfig,
+} from './settings.ts';
 import { CORE_MAP } from './universe.ts';
 import { getFnoLotSizeMap } from './upstox.ts';
 
@@ -43,6 +50,7 @@ const config: AlertScannerConfig = {
   postMarketReport: true,
   thresholdPct: 2.0,
   telegramEnabled: true,
+  ...getPersistedAlertOverrides(),
 };
 
 const lastOptionPcr = new Map<string, number>();
@@ -54,6 +62,7 @@ const cooldowns = new Map<string, number>();
 let lastScanAt: string | null = null;
 let lastTelegramSentAt: string | null = null;
 let lastTelegramError: string | null = null;
+let lastTelegramBotUsername: string | null = null;
 let scannerStarted = false;
 let scanInProgress = false;
 
@@ -139,13 +148,14 @@ async function emitAlert(
       payload.stopLoss && payload.target1
         ? `SL: ₹${payload.stopLoss.toLocaleString('en-IN')} · T1: ₹${payload.target1.toLocaleString('en-IN')}${payload.target2 ? ` · T2: ₹${payload.target2.toLocaleString('en-IN')}` : ''}${payload.lotSize ? ` · 1 Lot: ${payload.lotSize}` : ''}`
         : '';
+    const brokerLabel = BROKER_DEFINITIONS[payload.source]?.name || 'Market';
     const msg = [
       `<b>${badge} · ${escapeHtml(displayLabel)}</b>`,
       `${isOpt ? 'Premium' : 'Price'}: <b>₹${payload.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b> (${pctStr} | ${openStr})`,
       levelLine,
       `Trigger: ${escapeHtml(payload.title)}`,
       payload.detail ? escapeHtml(payload.detail) : '',
-      `Sector: ${escapeHtml(payload.sector)} · ${payload.source === 'upstox' ? 'Upstox Real-Time' : 'Yahoo Feed'} · ${istTimeLabel(time)}`,
+      `Sector: ${escapeHtml(payload.sector)} · ${escapeHtml(brokerLabel)} Feed · ${istTimeLabel(time)}`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -637,6 +647,10 @@ export function getAlertsState(): AlertsStateResponse {
   };
 }
 
+export function getTelegramBotUsername(): string | null {
+  return lastTelegramBotUsername;
+}
+
 export function addCustomAlertRule(input: {
   sym: string;
   side: AlertSide;
@@ -681,6 +695,7 @@ export function updateAlertConfig(patch: Partial<AlertScannerConfig>): AlertScan
   if (typeof patch.thresholdPct === 'number' && Number.isFinite(patch.thresholdPct)) {
     config.thresholdPct = Math.max(0.5, Math.min(10, Math.round(patch.thresholdPct * 10) / 10));
   }
+  savePersistedAlertConfig(config);
   return { ...config };
 }
 
@@ -698,14 +713,67 @@ export async function triggerPostMarketTelegramReport() {
   return sendPostMarketTelegramReport(alerts, sendTelegramText);
 }
 
-export async function sendTestTelegramAlert(): Promise<{ ok: boolean; error?: string }> {
+export async function probeTelegramBot(): Promise<{
+  ok: boolean;
+  botUsername: string | null;
+  botName: string | null;
+  error?: string;
+}> {
+  const { token } = getTelegramCreds();
+  if (!token) {
+    return {
+      ok: false,
+      botUsername: null,
+      botName: null,
+      error: 'TELEGRAM_BOT_TOKEN is missing. Add it in AI Studio Settings → Secrets.',
+    };
+  }
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/getMe`, {
+      signal: AbortSignal.timeout(7000),
+    });
+    const json: any = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.ok) {
+      const msg = String(json?.description || `Telegram HTTP ${res.status}`);
+      lastTelegramError = msg;
+      return { ok: false, botUsername: null, botName: null, error: msg };
+    }
+    const username = json?.result?.username ? `@${String(json.result.username)}` : null;
+    const botName = json?.result?.first_name ? String(json.result.first_name) : null;
+    lastTelegramBotUsername = username;
+    return { ok: true, botUsername: username, botName };
+  } catch (err: any) {
+    return {
+      ok: false,
+      botUsername: null,
+      botName: null,
+      error: err?.message || 'Telegram getMe request failed',
+    };
+  }
+}
+
+export async function sendTestTelegramAlert(): Promise<{
+  ok: boolean;
+  botUsername: string | null;
+  botName: string | null;
+  error?: string;
+}> {
+  const probe = await probeTelegramBot();
+  const activeBroker = getAppSettings().activeBroker;
+  const brokerName = BROKER_DEFINITIONS[activeBroker]?.name || activeBroker;
   const now = new Date().toISOString();
   const msg = [
-    `<b>✅ Vin's Market Alerts Connected</b>`,
-    `Your Telegram Bot is live and ready to deliver real-time NSE <b>BUY</b> and <b>SELL</b> alerts from Upstox.`,
-    `Active threshold: ±${config.thresholdPct}% intraday surge · Time: ${istTimeLabel(now)}`,
+    `<b>✅ Vin's Market · Telegram Connected</b>`,
+    `Your Telegram Bot${probe.botUsername ? ` (${escapeHtml(probe.botUsername)})` : ''} is live and ready to deliver real-time <b>BUY</b>, <b>SELL</b> &amp; <b>Option CE/PE</b> alerts.`,
+    `Active Broker: <b>${escapeHtml(brokerName)}</b> · Surge Threshold: ±${config.thresholdPct}% · ${istTimeLabel(now)}`,
   ].join('\n');
-  return sendTelegramText(msg);
+  const sent = await sendTelegramText(msg);
+  return {
+    ok: sent.ok,
+    botUsername: probe.botUsername,
+    botName: probe.botName,
+    error: sent.error,
+  };
 }
 
 export async function triggerMorningTokenCheck(notifyTelegram = true) {
@@ -714,6 +782,12 @@ export async function triggerMorningTokenCheck(notifyTelegram = true) {
 
 export async function triggerOpeningBellBrief() {
   return sendOpeningBellBrief(sendTelegramText);
+}
+
+export async function triggerPreMarketBattlePlanTelegram() {
+  const plan = await getPreMarketBattlePlan(true);
+  const html = buildPreMarketTelegramHtml(plan);
+  return sendTelegramText(html);
 }
 
 export function getKnownSymbolList(): string[] {

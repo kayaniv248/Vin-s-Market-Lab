@@ -14,8 +14,8 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { Bell, Calculator, ExternalLink, X } from 'lucide-react';
-import type { AlertSide, ChartResponse, ResearchNoteResponse } from '../types/market';
-import { fmtAgo, fmtInr, fmtNum, fmtPct, moveTone, safeHref } from '../utils/format';
+import type { AlertSide, BrokerId, ChartResponse, ResearchNoteResponse } from '../types/market';
+import { brokerDisplayName, fmtAgo, fmtInr, fmtNum, fmtPct, moveTone, safeHref } from '../utils/format';
 import { RiskCalculator } from './RiskCalculator';
 
 interface StockDetailModalProps {
@@ -72,7 +72,7 @@ export function StockDetailModal({
   const [chartData, setChartData] = useState<ChartResponse | null>(null);
   const [chartLoading, setChartLoading] = useState(true);
   const [chartError, setChartError] = useState<string | null>(null);
-  const [liveTick, setLiveTick] = useState<{ ltp: number | null; pct: number | null; source: 'upstox' | 'yahoo' } | null>(null);
+  const [liveTick, setLiveTick] = useState<{ ltp: number | null; pct: number | null; source: BrokerId } | null>(null);
 
   const [research, setResearch] = useState<ResearchNoteResponse | null>(null);
   const [researchLoading, setResearchLoading] = useState(false);
@@ -373,11 +373,11 @@ export function StockDetailModal({
     };
   }, [chartData, layers, tf]);
 
-  // Real-time live candle & LTP updater (3s when Upstox real-time is active, 8s on Yahoo)
+  // Real-time live candle & LTP updater (3s when real-time broker is active, 8s on Yahoo)
   useEffect(() => {
     if (!chartData || !chartData.candles.length) return;
     let active = true;
-    const intervalMs = chartData.source === 'upstox' ? 3000 : 8000;
+    const intervalMs = chartData.source && chartData.source !== 'yahoo' ? 3000 : 8000;
 
     const pollTick = () => {
       fetch(`/api/chart/tick?sym=${encodeURIComponent(sym)}&tf=${encodeURIComponent(tf)}`)
@@ -442,7 +442,9 @@ export function StockDetailModal({
               <strong className="text-[#141a26]">{fmtInr(shownLtp)}</strong>
               <span className={`font-bold ${moveTone(shownPct)}`}>{fmtPct(shownPct)}</span>
               <span className="text-xs font-sans text-[#6b7385]">
-                {shownSource === 'upstox' ? 'Upstox Real-Time (3s)' : 'Yahoo Public (8s)'}
+                {shownSource !== 'yahoo'
+                  ? `${brokerDisplayName(shownSource)} Real-Time (3s)`
+                  : 'Yahoo Public (8s)'}
               </span>
               {smc && (
                 <span className="text-xs text-[#6b7385]">

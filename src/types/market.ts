@@ -1,3 +1,5 @@
+export type BrokerId = 'upstox' | 'zerodha' | 'dhan' | 'angelone' | 'fyers' | 'yahoo';
+
 export interface Candle {
   time: number; // unix seconds
   open: number;
@@ -49,7 +51,7 @@ export interface SectorChip {
 export interface SmartMoneySnapshot {
   updatedAt: string;
   marketStatus: 'open' | 'pre-open' | 'closed';
-  source: 'upstox' | 'yahoo';
+  source: BrokerId;
   indices: IndexQuote[];
   breadth: {
     advances: number;
@@ -253,7 +255,7 @@ export interface ChartResponse {
   sym: string;
   name: string;
   tf: string;
-  source?: 'upstox' | 'yahoo';
+  source?: BrokerId;
   ltp: number | null;
   prev: number | null;
   pct: number | null;
@@ -417,7 +419,7 @@ export interface TriggeredAlert {
   ltp: number;
   pct: number;
   fromOpen: number;
-  source: 'upstox' | 'yahoo';
+  source: BrokerId;
   time: string;
   telegramSent: boolean;
   // Trade & 1-lot tracking metadata for Option Signals and Post-Market Analysis
@@ -513,7 +515,7 @@ export interface OptionSignalItem {
 export interface OptionSignalsResponse {
   updatedAt: string;
   marketStatus: 'open' | 'pre-open' | 'closed';
-  source: 'upstox' | 'yahoo';
+  source: BrokerId;
   liveChainActive: boolean;
   counts: {
     total: number;
@@ -575,7 +577,7 @@ export interface PostMarketAnalysisResponse {
   analyzedAt: string;
   sessionDate: string;
   marketStatus: 'open' | 'pre-open' | 'closed';
-  source: 'upstox' | 'yahoo';
+  source: BrokerId;
   summary: {
     totalAlerts: number;
     winners: number;
@@ -700,7 +702,7 @@ export interface OrbSignalItem {
 export interface OrbScanResponse {
   updatedAt: string;
   marketStatus: 'open' | 'pre-open' | 'closed';
-  source: 'upstox' | 'yahoo';
+  source: BrokerId;
   scannedCount: number;
   counts: {
     orbUp: number;
@@ -820,6 +822,217 @@ export interface MarketPulseResponse {
   calendar: MarketCalendarEvent[];
 }
 
+export interface BrokerEnvStatus {
+  envKey: string;
+  label: string;
+  present: boolean;
+  required: boolean;
+}
 
+export interface BrokerCatalogItem {
+  id: BrokerId;
+  name: string;
+  tagline: string;
+  realTimeQuotes: boolean;
+  intradayCandles: boolean;
+  optionChain: boolean;
+  tokenResetNote: string;
+  docsUrl: string;
+  envKeys: BrokerEnvStatus[];
+  configured: boolean;
+  active: boolean;
+  lastTickAt: string | null;
+  lastError: string | null;
+}
 
+export interface AppSettingsConfig {
+  activeBroker: BrokerId;
+  fallbackToYahoo: boolean;
+  quoteRefreshSec: 3 | 5 | 10;
+}
+
+export interface BrokerTestResult {
+  broker: BrokerId;
+  brokerName: string;
+  ok: boolean;
+  configured: boolean;
+  sampleSym: string;
+  sampleLtp: number | null;
+  latencyMs: number;
+  message: string;
+  checkedAt: string;
+}
+
+export interface TelegramTestResult {
+  ok: boolean;
+  botUsername: string | null;
+  botName: string | null;
+  message: string;
+  checkedAt: string;
+}
+
+export interface SettingsStateResponse {
+  config: AppSettingsConfig;
+  effectiveBroker: BrokerId;
+  effectiveBrokerName: string;
+  brokers: BrokerCatalogItem[];
+  telegram: {
+    configured: boolean;
+    hasToken: boolean;
+    hasChatId: boolean;
+    enabled: boolean;
+    lastSentAt: string | null;
+    lastError: string | null;
+    botUsername: string | null;
+  };
+  alertsConfig: AlertScannerConfig;
+  morning: MorningBriefStatus;
+  marketStatus: 'open' | 'pre-open' | 'closed';
+}
+
+export interface PreMarketMoverItem {
+  sym: string;
+  name: string;
+  sector: string;
+  ltp: number;
+  open: number;
+  prev: number;
+  gapPct: number;
+  pct: number;
+  volume: number;
+}
+
+export interface PreMarketKeyLevel {
+  sym: 'NIFTY' | 'BANKNIFTY';
+  spot: number | null;
+  prevClose: number | null;
+  impliedOpen: number | null;
+  expiry: string | null;
+  pcrOi: number | null;
+  bias: string;
+  support: number | null;
+  resistance: number | null;
+  maxPain: number | null;
+}
+
+export interface PreMarketPlaybookRule {
+  id: 'gap' | 'sectors' | 'levels' | 'sizing';
+  title: string;
+  action: string;
+  tone: 'bullish' | 'bearish' | 'neutral' | 'caution';
+}
+
+export interface PreMarketBattlePlanResponse {
+  updatedAt: string;
+  istTimeLabel: string;
+  sessionPhase: 'PRE_OPEN' | 'OPENING_DRIVE' | 'INTRADAY' | 'POST_MARKET';
+  sessionLabel: string;
+  feedSource: BrokerId;
+  feedName: string;
+  gapVerdict: {
+    classification: 'GAP_UP_LARGE' | 'GAP_UP' | 'FLAT' | 'GAP_DOWN' | 'GAP_DOWN_LARGE';
+    label: string;
+    impliedGapPts: number | null;
+    impliedGapPct: number | null;
+    giftPrice: number | null;
+    niftySpot: number | null;
+    guidance: string;
+  };
+  vixRegime: {
+    value: number | null;
+    pct: number | null;
+    zone: 'CALM' | 'NORMAL' | 'ELEVATED' | 'FEAR';
+    sizingLabel: string;
+    guidance: string;
+  };
+  institutionalStance: {
+    updatedLabel: string | null;
+    verdict: 'ACCUMULATION' | 'DII_ABSORBING' | 'DISTRIBUTION' | 'MIXED';
+    label: string;
+    fiiCash: number | null;
+    diiCash: number | null;
+    netCash: number | null;
+    fiiIdxFut: number | null;
+    fiiIdxOpt: number | null;
+    fiiStkFut: number | null;
+    fiveDayNetCash: number;
+    note: string;
+  };
+  keyLevels: PreMarketKeyLevel[];
+  gapUps: PreMarketMoverItem[];
+  gapDowns: PreMarketMoverItem[];
+  leadSectors: { name: string; avgPct: number; leader: string }[];
+  lagSectors: { name: string; avgPct: number; laggard: string }[];
+  catalysts: ImpactNewsItem[];
+  playbook: PreMarketPlaybookRule[];
+}
+
+export type StraddleRegime = 'THETA_DECAY' | 'SHORT_COVERING' | 'BREAKOUT_RISK' | 'BALANCED';
+
+export interface StraddlePoint {
+  time: number; // unix seconds
+  ceLtp: number;
+  peLtp: number;
+  straddle: number;
+  vwap: number;
+  volume: number;
+}
+
+export interface StrikeOiPulseRow {
+  strike: number;
+  isAtm: boolean;
+  distFromAtm: number;
+  callLtp: number;
+  putLtp: number;
+  combinedPremium: number;
+  callOi: number;
+  putOi: number;
+  callOiChg: number;
+  putOiChg: number;
+  callRecentOiDelta: number | null;
+  putRecentOiDelta: number | null;
+  callBuildup: OptionBuildup;
+  putBuildup: OptionBuildup;
+  writerBias: 'CALL_HEAVY' | 'PUT_HEAVY' | 'BOTH_WRITING' | 'UNWINDING' | 'BALANCED';
+}
+
+export interface OptionStraddlePulseResponse {
+  sym: string;
+  expiry: string;
+  expiries: string[];
+  updatedAt: string;
+  marketStatus: 'open' | 'pre-open' | 'closed';
+  spot: number;
+  atmStrike: number;
+  strikeStep: number;
+  lotSize: number;
+  callLtp: number;
+  putLtp: number;
+  currentStraddle: number;
+  prevCloseStraddle: number | null;
+  straddleChgPts: number | null;
+  decayFromClosePct: number | null;
+  straddleOpen: number | null;
+  decayFromOpenPct: number | null;
+  straddleVwap: number | null;
+  vwapDiffPts: number | null;
+  vwapDiffPct: number | null;
+  straddleHigh: number | null;
+  straddleLow: number | null;
+  netThetaPts: number;
+  netThetaPerDay: number;
+  netVegaPts: number;
+  avgIv: number;
+  expectedLow: number | null;
+  expectedHigh: number | null;
+  seriesSource: 'intraday' | 'historical_session' | 'live_poll' | 'spot_only';
+  seriesIntervalLabel: string;
+  regimeVerdict: StraddleRegime;
+  regimeLabel: string;
+  regimeHeadline: string;
+  regimeDetail: string;
+  series: StraddlePoint[];
+  nearStrikes: StrikeOiPulseRow[];
+  snapshotWindowSec: number | null;
+}
 

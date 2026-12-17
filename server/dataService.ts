@@ -1,4 +1,5 @@
 import type {
+  BrokerId,
   Candle,
   ChartResponse,
   HorizonRange,
@@ -31,10 +32,11 @@ import {
   YAHOO_INDICES,
 } from './universe.ts';
 import {
-  fetchUpstoxIntradayCandles,
-  fetchUpstoxQuotes,
-  isUpstoxConfigured,
-} from './upstox.ts';
+  fetchActiveBrokerIntradayCandles,
+  fetchActiveBrokerQuotes,
+  isActiveBrokerRealtime,
+} from './brokers.ts';
+import { resolveEffectiveBroker } from './settings.ts';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
 
@@ -45,6 +47,14 @@ interface CacheEntry<T> {
 
 const cache = new Map<string, CacheEntry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
+
+export function clearMarketQuoteCaches() {
+  for (const k of cache.keys()) {
+    if (k === 'sm_snapshot' || k.startsWith('broker_q:') || k.startsWith('broker_intraday:') || k.startsWith('y_tick:')) {
+      cache.delete(k);
+    }
+  }
+}
 
 function getCached<T>(key: string, ttlMs: number): T | null {
   const hit = cache.get(key);
@@ -254,11 +264,11 @@ function alignBucketTime(unixSec: number, tf: string): number {
   return Math.floor((unixSec - offset) / bucketSec) * bucketSec + offset;
 }
 
-// ---------- OHLCV Candles (Yahoo History + Real-Time Upstox Intraday & Live Tick) ----------
+// ---------- OHLCV Candles (Yahoo History + Real-Time Broker Overlay & Live Tick) ----------
 export async function fetchCandles(
   sym: string,
   tf: string
-): Promise<{ candles: Candle[]; ltp: number | null; prev: number | null; source: 'upstox' | 'yahoo' }> {
+): Promise<{ candles: Candle[]; ltp: number | null; prev: number | null; source: BrokerId }> {
   const rangeMap: Record<string, string> = {
     '1m': '5d',
     '5m': '1mo',
@@ -269,7 +279,8 @@ export async function fetchCandles(
   const rng = rangeMap[tf] || '1y';
   const isExternalMacro = sym.startsWith('^') || sym.includes('=');
   const ySym = YAHOO_INDICES[sym]?.yahoo || (isExternalMacro || sym.endsWith('.NS') ? sym : `${sym}.NS`);
-  const histTtl = tf === '1d' ? 30 * 60 * 1000 : isUpstoxConfigured() ? 5 * 60 * 1000 : 8 * 1000;
+  const brokerRealtime = isActiveBrokerRealtime();
+  const histTtl = tf === '1d' ? 30 * 60 * 1000 : brokerRealtime ? 5 * 60 * 1000 : 8 * 1000;
 
   const base = await cachedAsync(`candles:${ySym}:${tf}`, histTtl, async () => {
     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}?interval=${encodeURIComponent(tf)}&range=${encodeURIComponent(rng)}`;
@@ -312,31 +323,34 @@ export async function fetchCandles(
     };
   });
 
-  if (!isUpstoxConfigured() || isExternalMacro) {
+  if (!brokerRealtime || isExternalMacro) {
     return { ...base, source: 'yahoo' };
   }
 
-  // Merge real-time Upstox intraday candles + live tick quote
+  // Merge real-time broker intraday candles + live tick quote
+  const effectiveBroker = resolveEffectiveBroker();
   let candles = [...base.candles];
   let ltp = base.ltp;
   let prev = base.prev;
-  let usedUpstox = false;
+  let activeSource: BrokerId = 'yahoo';
 
-  const [upCandles, upQuoteMap] = await Promise.all([
+  const [brokerCandles, brokerQuoteRes] = await Promise.all([
     tf !== '1d'
-      ? cachedAsync(`up_intraday:${sym}:${tf}`, 4 * 1000, () => fetchUpstoxIntradayCandles(sym, tf))
+      ? cachedAsync(`broker_intraday:${effectiveBroker}:${sym}:${tf}`, 4 * 1000, () =>
+          fetchActiveBrokerIntradayCandles(sym, tf)
+        )
       : Promise.resolve(null),
-    cachedAsync(`up_q:${sym}`, 2500, () => fetchUpstoxQuotes([sym])),
+    cachedAsync(`broker_q:${effectiveBroker}:${sym}`, 2500, () => fetchActiveBrokerQuotes([sym])),
   ]);
 
-  if (upCandles && upCandles.length > 0) {
-    candles = mergeCandles(candles, upCandles);
-    usedUpstox = true;
+  if (brokerCandles && brokerCandles.length > 0) {
+    candles = mergeCandles(candles, brokerCandles);
+    activeSource = effectiveBroker;
   }
 
-  const q = upQuoteMap?.get(sym.toUpperCase());
+  const q = brokerQuoteRes?.quotes?.get(sym.toUpperCase());
   if (q && q.ltp > 0) {
-    usedUpstox = true;
+    activeSource = brokerQuoteRes.source;
     ltp = r2(q.ltp);
     prev = r2(q.prev);
     const isMarketOpen = getMarketStatus() === 'open';
@@ -383,27 +397,30 @@ export async function fetchCandles(
     }
   }
 
-  return { candles, ltp, prev, source: usedUpstox ? 'upstox' : 'yahoo' };
+  return { candles, ltp, prev, source: activeSource };
 }
 
 // Fast 2-3s live tick for the currently open candlestick chart
 export async function getChartLiveTick(sym: string, tf: string) {
   const upper = sym.toUpperCase();
-  const isUpstox = isUpstoxConfigured();
+  const brokerRealtime = isActiveBrokerRealtime();
+  const effectiveBroker = resolveEffectiveBroker();
 
-  if (isUpstox) {
-    const [qMap, upCandles] = await Promise.all([
-      cachedAsync(`up_q:${upper}`, 2000, () => fetchUpstoxQuotes([upper])),
+  if (brokerRealtime) {
+    const [brokerQuoteRes, brokerCandles] = await Promise.all([
+      cachedAsync(`broker_q:${effectiveBroker}:${upper}`, 2000, () => fetchActiveBrokerQuotes([upper])),
       tf !== '1d'
-        ? cachedAsync(`up_intraday:${upper}:${tf}`, 3000, () => fetchUpstoxIntradayCandles(upper, tf))
+        ? cachedAsync(`broker_intraday:${effectiveBroker}:${upper}:${tf}`, 3000, () =>
+            fetchActiveBrokerIntradayCandles(upper, tf)
+          )
         : Promise.resolve(null),
     ]);
-    const q = qMap?.get(upper);
+    const q = brokerQuoteRes?.quotes?.get(upper);
     if (q && q.ltp > 0) {
       const pct = q.prev > 0 ? r2(((q.ltp / q.prev) - 1) * 100) : null;
       const isMarketOpen = getMarketStatus() === 'open';
       const bTime = alignBucketTime(q.timestamp || Math.floor(Date.now() / 1000), tf);
-      const latestBar = upCandles && upCandles.length ? upCandles[upCandles.length - 1] : null;
+      const latestBar = brokerCandles && brokerCandles.length ? brokerCandles[brokerCandles.length - 1] : null;
       let candle: Candle | null = null;
       if (tf === '1d') {
         if (isMarketOpen) {
@@ -438,7 +455,7 @@ export async function getChartLiveTick(sym: string, tf: string) {
       return {
         sym: upper,
         tf,
-        source: 'upstox' as const,
+        source: brokerQuoteRes.source,
         ltp: r2(q.ltp),
         prev: r2(q.prev),
         pct,
@@ -498,7 +515,7 @@ export async function getChartLiveTick(sym: string, tf: string) {
 
 // ---------- Smart Money Snapshot ----------
 export async function getSmartMoneySnapshot(): Promise<SmartMoneySnapshot> {
-  const ttl = isUpstoxConfigured() ? 3000 : 12000;
+  const ttl = isActiveBrokerRealtime() ? 3000 : 12000;
   return cachedAsync('sm_snapshot', ttl, async () => {
     const dir = await getNifty500Directory();
     const indexSyms = Object.keys(YAHOO_INDICES);
@@ -506,17 +523,18 @@ export async function getSmartMoneySnapshot(): Promise<SmartMoneySnapshot> {
     const stockSyms = CORE_UNIVERSE.map((m) => m.sym);
     const stockYahoo = stockSyms.map((s) => `${s}.NS`);
 
-    // Keep Yahoo Spark cached 30s for intraday sparklines & replay frames while Upstox updates every 3s!
-    const [sparkMap, upstoxOverlay] = await Promise.all([
+    // Keep Yahoo Spark cached 30s for intraday sparklines & replay frames while active broker updates live!
+    const [sparkMap, brokerRes] = await Promise.all([
       cachedAsync('yahoo_spark_all', 30 * 1000, () => fetchSparkBatch([...indexYahoo, ...stockYahoo])),
-      fetchUpstoxQuotes([...indexSyms, ...stockSyms]),
+      fetchActiveBrokerQuotes([...indexSyms, ...stockSyms]),
     ]);
+    const brokerOverlay = brokerRes.quotes;
 
     const indices: IndexQuote[] = Object.entries(YAHOO_INDICES).map(([sym, meta]) => {
       const s = sparkMap.get(meta.yahoo);
-      const up = upstoxOverlay?.get(sym);
-      const ltp = up?.ltp ?? s?.ltp ?? 0;
-      const prev = up?.prev ?? s?.prev ?? ltp;
+      const bq = brokerOverlay?.get(sym);
+      const ltp = bq?.ltp ?? s?.ltp ?? 0;
+      const prev = bq?.prev ?? s?.prev ?? ltp;
       const pct = prev > 0 ? ((ltp / prev) - 1) * 100 : 0;
       return {
         symbol: sym,
@@ -524,8 +542,8 @@ export async function getSmartMoneySnapshot(): Promise<SmartMoneySnapshot> {
         ltp: r2(ltp) ?? 0,
         prev: r2(prev) ?? 0,
         pct: r2(pct) ?? 0,
-        high: r2(up?.high ?? s?.high ?? ltp) ?? 0,
-        low: r2(up?.low ?? s?.low ?? ltp) ?? 0,
+        high: r2(bq?.high ?? s?.high ?? ltp) ?? 0,
+        low: r2(bq?.low ?? s?.low ?? ltp) ?? 0,
         spark: s?.spark ?? [],
         times: s?.times ?? [],
       };
@@ -534,13 +552,13 @@ export async function getSmartMoneySnapshot(): Promise<SmartMoneySnapshot> {
     const stocks: StockTick[] = [];
     for (const meta of CORE_UNIVERSE) {
       const s = sparkMap.get(`${meta.sym}.NS`);
-      const up = upstoxOverlay?.get(meta.sym);
-      const ltp = up?.ltp ?? s?.ltp ?? 0;
+      const bq = brokerOverlay?.get(meta.sym);
+      const ltp = bq?.ltp ?? s?.ltp ?? 0;
       if (!ltp) continue;
-      const prev = up?.prev ?? s?.prev ?? ltp;
-      const open = up?.open ?? s?.open ?? ltp;
-      const high = up?.high ?? s?.high ?? ltp;
-      const low = up?.low ?? s?.low ?? ltp;
+      const prev = bq?.prev ?? s?.prev ?? ltp;
+      const open = bq?.open ?? s?.open ?? ltp;
+      const high = bq?.high ?? s?.high ?? ltp;
+      const low = bq?.low ?? s?.low ?? ltp;
       const pct = prev > 0 ? ((ltp / prev) - 1) * 100 : 0;
       const fromOpen = open > 0 ? ((ltp / open) - 1) * 100 : 0;
       stocks.push({
@@ -555,7 +573,7 @@ export async function getSmartMoneySnapshot(): Promise<SmartMoneySnapshot> {
         low: r2(low) ?? 0,
         pct: r2(pct) ?? 0,
         fromOpen: r2(fromOpen) ?? 0,
-        volume: up?.volume ?? s?.volume ?? 0,
+        volume: bq?.volume ?? s?.volume ?? 0,
         spark: s?.spark ?? [],
         times: s?.times ?? [],
       });
@@ -642,7 +660,7 @@ export async function getSmartMoneySnapshot(): Promise<SmartMoneySnapshot> {
     return {
       updatedAt: new Date().toISOString(),
       marketStatus: getMarketStatus(),
-      source: upstoxOverlay ? 'upstox' : 'yahoo',
+      source: brokerOverlay ? brokerRes.source : 'yahoo',
       indices,
       breadth: { advances, declines, unchanged, total: stocks.length },
       groups,

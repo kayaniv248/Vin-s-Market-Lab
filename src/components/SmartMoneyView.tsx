@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowDownRight, ArrowUpRight, Pause, Play, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import type { SmartMoneySnapshot } from '../types/market';
-import { fmtInr, fmtPct, fmtVol, moveTone } from '../utils/format';
+import { brokerDisplayName, fmtInr, fmtPct, fmtVol, moveTone } from '../utils/format';
 import { Sparkline } from './Sparkline';
 import { OrbBreakoutPanel } from './OrbBreakoutPanel';
 
@@ -120,7 +120,7 @@ export function SmartMoneyView({ data, loading, error, onSelectSymbol, onRefresh
           </h1>
           <p className="mt-1.5 text-xs text-[#6b7385]">
             NSE F&amp;O intraday flow · {data.stocks.length} liquid leaders ·{' '}
-            {data.source === 'upstox' ? 'Upstox real-time feed' : 'Yahoo Finance public tape'} · Market{' '}
+            {data.source !== 'yahoo' ? `${brokerDisplayName(data.source)} real-time feed` : 'Yahoo Finance public tape'} · Market{' '}
             <span className="font-semibold text-[#141a26]">{data.marketStatus}</span>
           </p>
         </div>

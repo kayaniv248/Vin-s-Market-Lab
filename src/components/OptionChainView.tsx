@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, Calculator, ChevronDown, ChevronUp, LineChart, RefreshCw, Search, Sparkles, X } from 'lucide-react';
+import { Activity, BarChart3, Calculator, ChevronDown, ChevronUp, LineChart, RefreshCw, Search, Sparkles, X } from 'lucide-react';
 import type {
   OptionBuildup,
   OptionChainResponse,
@@ -9,6 +9,7 @@ import type {
 } from '../types/market';
 import { fmtAgo, fmtInr } from '../utils/format';
 import { OptionSignalsPanel } from './OptionSignalsPanel';
+import { OptionStraddlePanel } from './OptionStraddlePanel';
 import { FNO_LOT_SIZES, RiskCalculator } from './RiskCalculator';
 
 interface OptionChainViewProps {
@@ -75,13 +76,15 @@ function biasTone(bias: OptionChainResponse['summary']['bias']): string {
 }
 
 export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
-  const [viewMode, setViewMode] = useState<'signals' | 'chain'>('signals');
+  const [viewMode, setViewMode] = useState<'signals' | 'straddle' | 'chain'>('signals');
   const [sym, setSym] = useState<string>('NIFTY');
   const [customInput, setCustomInput] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchResults, setSearchResults] = useState<OptionUnderlyingItem[]>([]);
   const [searching, setSearching] = useState(false);
   const [expiry, setExpiry] = useState<string>('');
+  const [straddleExpiries, setStraddleExpiries] = useState<string[]>([]);
+  const [straddleRefreshTick, setStraddleRefreshTick] = useState(0);
   const [windowSize, setWindowSize] = useState<number>(10);
   const [data, setData] = useState<OptionChainResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -170,16 +173,18 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
   );
 
   useEffect(() => {
+    if (viewMode !== 'chain') return;
     loadChain(sym, expiry || undefined, false);
-  }, [sym, expiry, loadChain]);
+  }, [sym, expiry, viewMode, loadChain]);
 
-  // Live 6-second refresh while on the Option Chain tab
+  // Live 6-second refresh while on the Option Chain view
   useEffect(() => {
+    if (viewMode !== 'chain') return;
     const id = window.setInterval(() => {
       loadChain(sym, expiry || undefined, true);
     }, 6000);
     return () => window.clearInterval(id);
-  }, [sym, expiry, loadChain]);
+  }, [sym, expiry, viewMode, loadChain]);
 
   const handleSelectUnderlying = (nextSym: string) => {
     const clean = nextSym.trim().toUpperCase();
@@ -270,6 +275,16 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
             </button>
             <button
               type="button"
+              onClick={() => setViewMode('straddle')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors ${
+                viewMode === 'straddle' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              Straddle &amp; ΔOI
+            </button>
+            <button
+              type="button"
               onClick={() => setViewMode('chain')}
               className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors ${
                 viewMode === 'chain' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
@@ -280,7 +295,7 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
             </button>
           </div>
 
-          {viewMode === 'chain' && (
+          {viewMode !== 'signals' && (
             <>
               <button
                 onClick={() => onSelectSymbol(sym, '5m')}
@@ -290,11 +305,17 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
                 {sym} Chart
               </button>
               <button
-                onClick={() => loadChain(sym, expiry || undefined, false)}
-                disabled={loading}
+                onClick={() => {
+                  if (viewMode === 'straddle') {
+                    setStraddleRefreshTick((n) => n + 1);
+                  } else {
+                    loadChain(sym, expiry || undefined, false);
+                  }
+                }}
+                disabled={viewMode === 'chain' && loading}
                 className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md bg-[#141a26] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60 whitespace-nowrap"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${viewMode === 'chain' && loading ? 'animate-spin' : ''}`} />
                 Refresh
               </button>
             </>
@@ -336,7 +357,7 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
         />
       )}
 
-      {viewMode === 'chain' && (
+      {(viewMode === 'chain' || viewMode === 'straddle') && (
         <>
 
       {/* Selector Bar: Index Tabs + F&O Stock Lookup + Expiry + Strike Window */}
@@ -453,9 +474,9 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
               )}
             </div>
 
-            {data?.expiries && data.expiries.length > 0 && (
+            {(data?.expiries?.length ? data.expiries : straddleExpiries).length > 0 && (
               <select
-                value={expiry || data.expiry}
+                value={expiry || data?.expiry || straddleExpiries[0] || ''}
                 onChange={(e) => {
                   setExpandedStrike(null);
                   setExpiry(e.target.value);
@@ -463,7 +484,7 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
                 aria-label="Option Expiry Date"
                 className="min-h-[38px] rounded-md border border-[#d9dee6] bg-[#f8f9fb] px-2.5 font-mono text-xs font-semibold text-[#141a26] focus:border-[#2563eb] focus:outline-none"
               >
-                {data.expiries.slice(0, 8).map((exp, i) => (
+                {(data?.expiries?.length ? data.expiries : straddleExpiries).slice(0, 8).map((exp, i) => (
                   <option key={exp} value={exp}>
                     {fmtExpiryLabel(exp, i)}
                   </option>
@@ -471,19 +492,21 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
               </select>
             )}
 
-            <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
-              {STRIKE_WINDOWS.map((w) => (
-                <button
-                  key={w}
-                  onClick={() => setWindowSize(w)}
-                  className={`min-h-[34px] rounded px-2.5 font-mono text-xs font-semibold ${
-                    windowSize === w ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
-                  }`}
-                >
-                  {w >= 999 ? 'All' : `±${w}`}
-                </button>
-              ))}
-            </div>
+            {viewMode === 'chain' && (
+              <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
+                {STRIKE_WINDOWS.map((w) => (
+                  <button
+                    key={w}
+                    onClick={() => setWindowSize(w)}
+                    className={`min-h-[34px] rounded px-2.5 font-mono text-xs font-semibold ${
+                      windowSize === w ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
+                    }`}
+                  >
+                    {w >= 999 ? 'All' : `±${w}`}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -522,6 +545,20 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
         </div>
       </div>
 
+      {viewMode === 'straddle' && (
+        <OptionStraddlePanel
+          sym={sym}
+          expiry={expiry}
+          refreshSignal={straddleRefreshTick}
+          onSyncExpiries={(exps, activeExp) => {
+            setStraddleExpiries(exps);
+            setExpiry((prev) => (prev && exps.includes(prev) ? prev : activeExp));
+          }}
+        />
+      )}
+
+      {viewMode === 'chain' && (
+        <>
       {/* Error State */}
       {error && (
         <div className="rounded-lg border border-[#f5c2c7] bg-[#fdf2f4] p-4 text-xs text-[#9b1c2c]">
@@ -825,6 +862,8 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
               </table>
             </div>
           </div>
+        </>
+      )}
         </>
       )}
         </>

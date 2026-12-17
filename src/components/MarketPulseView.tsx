@@ -9,6 +9,7 @@ import {
   Newspaper,
   RefreshCw,
   ShieldCheck,
+  Sunrise,
   TrendingUp,
 } from 'lucide-react';
 import type {
@@ -18,9 +19,11 @@ import type {
   NewsCategoryFilter,
 } from '../types/market';
 import { fmtAgo, fmtPct, moveTone } from '../utils/format';
+import { PreMarketBattlePlanPanel } from './PreMarketBattlePlanPanel';
 
 interface MarketPulseViewProps {
   onOpenOptions: () => void;
+  onSelectSymbol: (sym: string, tf?: string) => void;
 }
 
 function fmtCr(n: number | null): string {
@@ -62,7 +65,15 @@ function countdownLabel(daysAway: number): string {
   return `In ${daysAway}d`;
 }
 
-export function MarketPulseView({ onOpenOptions }: MarketPulseViewProps) {
+export function MarketPulseView({ onOpenOptions, onSelectSymbol }: MarketPulseViewProps) {
+  const [pulseMode, setPulseMode] = useState<'pulse' | 'battleplan'>(() => {
+    // Auto-focus 8:55 AM Battle Plan during pre-market/opening bell window (08:30–09:30 IST)
+    const ist = new Date(Date.now() + 5.5 * 3600 * 1000);
+    const day = ist.getUTCDay();
+    const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+    if (day >= 1 && day <= 5 && mins >= 510 && mins <= 570) return 'battleplan';
+    return 'pulse';
+  });
   const [data, setData] = useState<MarketPulseResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -131,39 +142,73 @@ export function MarketPulseView({ onOpenOptions }: MarketPulseViewProps) {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          {data && (
-            <span className="hidden font-mono text-[11px] text-[#6b7385] sm:inline">
-              Updated {fmtAgo(data.updatedAt)}
-            </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center rounded-md border border-[#d9dee6] bg-white p-0.5">
+            <button
+              type="button"
+              onClick={() => setPulseMode('pulse')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                pulseMode === 'pulse' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
+              }`}
+            >
+              <Globe className="h-3.5 w-3.5" />
+              Global Pulse
+            </button>
+            <button
+              type="button"
+              onClick={() => setPulseMode('battleplan')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                pulseMode === 'battleplan' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
+              }`}
+            >
+              <Sunrise className="h-3.5 w-3.5" />
+              8:55 AM Battle Plan
+            </button>
+          </div>
+
+          {pulseMode === 'pulse' && (
+            <>
+              {data && (
+                <span className="hidden font-mono text-[11px] text-[#6b7385] sm:inline">
+                  Updated {fmtAgo(data.updatedAt)}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => loadPulse(true, false)}
+                disabled={loading}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md bg-[#141a26] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60 whitespace-nowrap"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            onClick={() => loadPulse(true, false)}
-            disabled={loading}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md bg-[#141a26] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60 whitespace-nowrap"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
         </div>
       </div>
 
-      {/* Error State */}
-      {error && (
-        <div className="rounded-lg border border-[#f5c2c7] bg-[#fdf2f4] p-4 text-xs text-[#9b1c2c]">
-          <strong className="font-semibold">Market Pulse Unavailable:</strong> {error}
-        </div>
-      )}
+      {pulseMode === 'battleplan' ? (
+        <PreMarketBattlePlanPanel
+          onSelectSymbol={onSelectSymbol}
+          onOpenOptions={onOpenOptions}
+        />
+      ) : (
+        <>
+          {/* Error State */}
+          {error && (
+            <div className="rounded-lg border border-[#f5c2c7] bg-[#fdf2f4] p-4 text-xs text-[#9b1c2c]">
+              <strong className="font-semibold">Market Pulse Unavailable:</strong> {error}
+            </div>
+          )}
 
-      {/* Loading Skeleton */}
-      {loading && !data && !error && (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="h-28 animate-pulse rounded-lg border border-[#d9dee6] bg-white p-4" />
-          ))}
-        </div>
-      )}
+          {/* Loading Skeleton */}
+          {loading && !data && !error && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <div key={i} className="h-28 animate-pulse rounded-lg border border-[#d9dee6] bg-white p-4" />
+              ))}
+            </div>
+          )}
 
       {data && (
         <>
@@ -608,6 +653,8 @@ export function MarketPulseView({ onOpenOptions }: MarketPulseViewProps) {
               </div>
             )}
           </div>
+        </>
+      )}
         </>
       )}
     </div>
