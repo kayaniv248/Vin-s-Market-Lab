@@ -119,12 +119,12 @@ export function AlertsView({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center rounded-md border border-[#d9dee6] bg-white p-0.5">
+        <div className="flex max-w-full flex-wrap items-center gap-2">
+          <div className="flex max-w-full items-center overflow-x-auto no-scrollbar rounded-md border border-[#d9dee6] bg-white p-0.5">
             <button
               type="button"
               onClick={() => setViewMode('live')}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'live' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
               }`}
             >
@@ -134,7 +134,7 @@ export function AlertsView({
             <button
               type="button"
               onClick={() => setViewMode('postmarket')}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'postmarket' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
               }`}
             >
@@ -146,7 +146,7 @@ export function AlertsView({
           <button
             onClick={handleScanNow}
             disabled={scanning}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-[#2563eb] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60 whitespace-nowrap"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-[#2563eb] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
             {scanning ? 'Scanning…' : 'Scan Market Now'}
@@ -308,13 +308,13 @@ export function AlertsView({
               {visibleAlerts.length} alerts · Tap any alert to open its live candlestick chart immediately
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
+          <div className="flex max-w-full flex-wrap items-center gap-2">
+            <div className="flex max-w-full items-center overflow-x-auto no-scrollbar rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
               {(['ALL', 'BUY', 'SELL', 'OPTIONS'] as const).map((f) => (
                 <button
                   key={f}
                   onClick={() => setFilterSide(f)}
-                  className={`min-h-[34px] rounded px-2.5 text-xs font-semibold ${
+                  className={`min-h-[34px] rounded px-2.5 text-xs font-semibold whitespace-nowrap shrink-0 ${
                     filterSide === f ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
                   }`}
                 >
@@ -325,7 +325,7 @@ export function AlertsView({
             {(alertsState?.alerts?.length || 0) > 0 && (
               <button
                 onClick={handleClearAlerts}
-                className="min-h-[36px] rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#525b6e] hover:text-[#c93348]"
+                className="min-h-[36px] rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#525b6e] hover:text-[#c93348] whitespace-nowrap shrink-0"
               >
                 Clear
               </button>
@@ -350,14 +350,14 @@ export function AlertsView({
                 className="flex w-full flex-wrap items-center justify-between gap-3 py-3 text-left transition-colors hover:bg-[#f4f7fc]"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
                     <span className={`font-mono font-bold ${a.side === 'BUY' ? 'text-[#1b8a4b]' : 'text-[#c93348]'}`}>
                       {a.side}
                     </span>
                     <span className="font-bold text-[#141a26]">{a.contractLabel || a.sym}</span>
                     {(a.instrumentType === 'INDEX_OPT' || a.instrumentType === 'STOCK_OPT') && (
-                      <span className="rounded border border-[#d9dee6] bg-[#f8f9fb] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#141a26]">
-                        {a.instrumentType === 'INDEX_OPT' ? 'INDEX OPT' : 'STOCK OPT'}
+                      <span className="font-mono text-[10.5px] font-semibold text-[#525b6e]">
+                        · {a.instrumentType === 'INDEX_OPT' ? 'Index Opt' : 'Stock Opt'}
                       </span>
                     )}
                     {a.lotSize && (

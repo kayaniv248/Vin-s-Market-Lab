@@ -1,6 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { BarChart3, CheckCircle2, ClipboardCheck, RefreshCw, Send, XCircle } from 'lucide-react';
-import type { PostMarketAnalysisResponse, PostMarketOutcome } from '../types/market';
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  BarChart3,
+  CheckCircle2,
+  ClipboardCheck,
+  Clock,
+  MinusCircle,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Send,
+  XCircle,
+} from 'lucide-react';
+import type { PostMarketAnalysisResponse, PostMarketOutcome, PostMarketTradeAudit } from '../types/market';
 import { fmtAgo, fmtInr } from '../utils/format';
 
 interface PostMarketAnalysisPanelProps {
@@ -16,27 +27,31 @@ function fmtSignedInr(n: number): string {
   return '₹0';
 }
 
-function outcomeBadgeClass(outcome: PostMarketOutcome): string {
-  if (outcome === 'TARGET_2' || outcome === 'TARGET_1') {
-    return 'border-[#b7e0c6] bg-[#e8f6ee] text-[#17603a]';
-  }
-  if (outcome === 'PROFIT') {
-    return 'border-[#ccebd8] bg-[#f2fbf5] text-[#1b8a4b]';
-  }
-  if (outcome === 'SL_HIT') {
-    return 'border-[#f5c2c7] bg-[#fdecef] text-[#b42336]';
-  }
-  if (outcome === 'LOSS') {
-    return 'border-[#f8d7da] bg-[#fff5f6] text-[#c93348]';
-  }
-  return 'border-[#e5e9f0] bg-[#f8f9fb] text-[#525b6e]';
+function outcomeTextClass(outcome: PostMarketOutcome): string {
+  if (outcome === 'TARGET_2' || outcome === 'TARGET_1') return 'text-[#17603a] font-bold';
+  if (outcome === 'PROFIT') return 'text-[#1b8a4b] font-semibold';
+  if (outcome === 'SL_HIT') return 'text-[#b42336] font-bold';
+  if (outcome === 'LOSS') return 'text-[#c93348] font-semibold';
+  return 'text-[#525b6e] font-medium';
 }
 
-function fmtIstTime(iso: string): string {
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return '—';
-  const ist = new Date(ts + 5.5 * 3600 * 1000);
-  return `${ist.toISOString().slice(11, 16)} IST`;
+function isSucceededOutcome(t: PostMarketTradeAudit): boolean {
+  return t.outcome === 'TARGET_2' || t.outcome === 'TARGET_1' || t.outcome === 'PROFIT' || t.oneLotPnl > 0;
+}
+
+function isFailedOutcome(t: PostMarketTradeAudit): boolean {
+  return t.outcome === 'SL_HIT' || t.outcome === 'LOSS' || t.oneLotPnl < 0;
+}
+
+interface ComputedStockAvg {
+  rowCount: number;
+  wins: number;
+  losses: number;
+  avgEntry: number;
+  avgExit: number;
+  avgPct: number;
+  avgPnl: number;
+  netPnl: number;
 }
 
 export function PostMarketAnalysisPanel({
@@ -45,8 +60,9 @@ export function PostMarketAnalysisPanel({
   scanning,
 }: PostMarketAnalysisPanelProps) {
   const [scope, setScope] = useState<'today' | 'all'>('today');
-  const [instFilter, setInstFilter] = useState<'ALL' | 'INDEX_OPT' | 'STOCK_OPT' | 'EQUITY'>('ALL');
-  const [outcomeFilter, setOutcomeFilter] = useState<'ALL' | 'WIN' | 'LOSS'>('ALL');
+  const [instFilter, setInstFilter] = useState<'ALL' | 'EQUITY' | 'INDEX_OPT' | 'STOCK_OPT'>('ALL');
+  const [outcomeFilter, setOutcomeFilter] = useState<'ALL' | 'SUCCEEDED' | 'FAILED' | 'FLAT'>('ALL');
+  const [searchQuery, setSearchQuery] = useState('');
   const [data, setData] = useState<PostMarketAnalysisResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -80,7 +96,10 @@ export function PostMarketAnalysisPanel({
       const json = await res.json();
       if (json.analysis) setData(json.analysis);
       if (res.ok && json.ok) {
-        setReportFeedback({ tone: 'ok', text: 'Post-Market 1-Lot Scorecard delivered to your Telegram!' });
+        setReportFeedback({
+          tone: 'ok',
+          text: 'Complete Post-Market 1-Lot tabular audit delivered to your Telegram!',
+        });
       } else {
         setReportFeedback({ tone: 'err', text: json.error || 'Could not send Telegram report.' });
       }
@@ -96,50 +115,107 @@ export function PostMarketAnalysisPanel({
 
   const filteredTrades = useMemo(() => {
     if (!data) return [];
+    const q = searchQuery.trim().toUpperCase();
     return data.trades.filter((t) => {
       if (instFilter !== 'ALL' && t.instrumentType !== instFilter) return false;
-      if (outcomeFilter === 'WIN' && t.oneLotPnl <= 0) return false;
-      if (outcomeFilter === 'LOSS' && t.oneLotPnl >= 0) return false;
+      if (outcomeFilter === 'SUCCEEDED' && !isSucceededOutcome(t)) return false;
+      if (outcomeFilter === 'FAILED' && !isFailedOutcome(t)) return false;
+      if (outcomeFilter === 'FLAT' && (isSucceededOutcome(t) || isFailedOutcome(t))) return false;
+      if (q && !t.contractLabel.toUpperCase().includes(q) && !t.sym.toUpperCase().includes(q)) {
+        return false;
+      }
       return true;
     });
-  }, [data, instFilter, outcomeFilter]);
+  }, [data, instFilter, outcomeFilter, searchQuery]);
+
+  // Compute live per-stock averages across consecutive rows of the same contractLabel
+  const groupAverages = useMemo(() => {
+    const groups = new Map<string, PostMarketTradeAudit[]>();
+    for (const t of filteredTrades) {
+      const arr = groups.get(t.contractLabel) || [];
+      arr.push(t);
+      groups.set(t.contractLabel, arr);
+    }
+    const out = new Map<string, ComputedStockAvg>();
+    for (const [label, rows] of groups.entries()) {
+      if (rows.length < 2) continue;
+      const n = rows.length;
+      let wins = 0;
+      let losses = 0;
+      let sumEntry = 0;
+      let sumExit = 0;
+      let sumPct = 0;
+      let sumPnl = 0;
+      for (const r of rows) {
+        sumEntry += r.entryPrice;
+        sumExit += r.exitPrice;
+        sumPct += r.pctMove;
+        sumPnl += r.oneLotPnl;
+        if (isSucceededOutcome(r)) wins++;
+        else if (isFailedOutcome(r)) losses++;
+      }
+      out.set(label, {
+        rowCount: n,
+        wins,
+        losses,
+        avgEntry: Math.round((sumEntry / n) * 100) / 100,
+        avgExit: Math.round((sumExit / n) * 100) / 100,
+        avgPct: Math.round((sumPct / n) * 100) / 100,
+        avgPnl: Math.round(sumPnl / n),
+        netPnl: sumPnl,
+      });
+    }
+    return out;
+  }, [filteredTrades]);
 
   const s = data?.summary;
 
   return (
     <div className="space-y-4">
-      {/* Header & Controls */}
+      {/* Header & Actions */}
       <div className="rounded-lg border border-[#d9dee6] bg-white p-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="flex items-center gap-2">
               <ClipboardCheck className="h-5 w-5 text-[#1b8a4b]" />
               <h2 className="font-display text-2xl font-bold text-[#141a26] leading-none">
-                POST-MARKET <span className="text-[#1b8a4b]">1-LOT</span> RE-ANALYSIS
+                POST-MARKET <span className="text-[#1b8a4b]">1-LOT</span> AUDIT TABLE
               </h2>
             </div>
             <p className="mt-1.5 text-xs text-[#6b7385]">
-              Re-analyzes every BUY/SELL notification sent by Vin&apos;s Market against closing/latest prices on <strong>1 standard NSE Lot</strong> — verifying what happened after each alert.
+              Ordered by stock/option with exact SL, Target 1 &amp; Target 2 hit times, sideways Re-Entry rows when price returns to Open after SL, per-stock averages, and <strong>4:00 PM IST</strong> Telegram push.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => loadAnalysis(scope)}
-              disabled={loading}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60"
+              type="button"
+              onClick={handleScanAndAnalyze}
+              disabled={scanning || loading}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60 whitespace-nowrap"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Re-Analyze Now
+              <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
+              {scanning ? 'Scanning…' : 'Scan & Log Now'}
             </button>
 
             <button
+              type="button"
+              onClick={() => loadAnalysis(scope)}
+              disabled={loading}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60 whitespace-nowrap"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Re-Analyze
+            </button>
+
+            <button
+              type="button"
               onClick={handleSendTelegramReport}
               disabled={sendingReport || !s?.totalAlerts}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md bg-[#141a26] px-3 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-50"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md bg-[#141a26] px-3.5 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-50 whitespace-nowrap"
             >
               <Send className="h-3.5 w-3.5" />
-              {sendingReport ? 'Sending…' : 'Send 1-Lot Report to Telegram'}
+              {sendingReport ? 'Sending…' : 'Send Full Table to Telegram'}
             </button>
           </div>
         </div>
@@ -155,7 +231,7 @@ export function PostMarketAnalysisPanel({
         )}
 
         {data && (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#eef1f5] pt-3">
+          <div className="mt-3 flex flex-col gap-2.5 border-t border-[#eef1f5] pt-3 lg:flex-row lg:items-center lg:justify-between">
             <div className="flex flex-wrap items-center gap-2">
               <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
                 {([
@@ -164,8 +240,9 @@ export function PostMarketAnalysisPanel({
                 ] as const).map(([val, label]) => (
                   <button
                     key={val}
+                    type="button"
                     onClick={() => setScope(val)}
-                    className={`min-h-[34px] rounded px-2.5 text-xs font-semibold ${
+                    className={`min-h-[34px] rounded px-2.5 text-xs font-semibold whitespace-nowrap ${
                       scope === val ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
                     }`}
                   >
@@ -174,17 +251,18 @@ export function PostMarketAnalysisPanel({
                 ))}
               </div>
 
-              <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
+              <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5 overflow-x-auto max-w-full no-scrollbar">
                 {([
                   ['ALL', 'All'],
+                  ['EQUITY', 'Stocks & ORB'],
                   ['INDEX_OPT', 'Index Opt'],
                   ['STOCK_OPT', 'Stock Opt'],
-                  ['EQUITY', 'Stocks/ORB'],
                 ] as const).map(([val, label]) => (
                   <button
                     key={val}
+                    type="button"
                     onClick={() => setInstFilter(val)}
-                    className={`min-h-[34px] rounded px-2.5 text-xs font-semibold ${
+                    className={`min-h-[34px] rounded px-2.5 text-xs font-semibold whitespace-nowrap shrink-0 ${
                       instFilter === val ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
                     }`}
                   >
@@ -193,16 +271,18 @@ export function PostMarketAnalysisPanel({
                 ))}
               </div>
 
-              <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
+              <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5 overflow-x-auto max-w-full no-scrollbar">
                 {([
                   ['ALL', 'All'],
-                  ['WIN', 'Profit'],
-                  ['LOSS', 'Loss'],
+                  ['SUCCEEDED', 'Succeeded'],
+                  ['FAILED', 'Failed'],
+                  ['FLAT', 'Flat'],
                 ] as const).map(([val, label]) => (
                   <button
                     key={val}
+                    type="button"
                     onClick={() => setOutcomeFilter(val)}
-                    className={`min-h-[34px] rounded px-2.5 text-xs font-semibold ${
+                    className={`min-h-[34px] rounded px-2.5 text-xs font-semibold whitespace-nowrap shrink-0 ${
                       outcomeFilter === val ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
                     }`}
                   >
@@ -212,9 +292,21 @@ export function PostMarketAnalysisPanel({
               </div>
             </div>
 
-            <span className="font-mono text-[11px] text-[#6b7385]">
-              Session {data.sessionDate} · Audited {fmtAgo(data.analyzedAt)}
-            </span>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative flex-1 sm:w-44 sm:flex-initial">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#8a93a6]" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Filter stock…"
+                  className="h-9 w-full rounded-md border border-[#d9dee6] bg-[#f8f9fb] pl-8 pr-2.5 font-mono text-xs text-[#141a26] placeholder:text-[#8a93a6] focus:border-[#141a26] focus:bg-white focus:outline-none"
+                />
+              </div>
+              <span className="font-mono text-[11px] text-[#6b7385] whitespace-nowrap">
+                Session {data.sessionDate} · {fmtAgo(data.analyzedAt)}
+              </span>
+            </div>
           </div>
         )}
       </div>
@@ -226,25 +318,26 @@ export function PostMarketAnalysisPanel({
       )}
 
       {loading && !data && (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {Array.from({ length: 4 }).map((_, i) => (
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+          {Array.from({ length: 5 }).map((_, i) => (
             <div key={i} className="h-24 animate-pulse rounded-lg border border-[#d9dee6] bg-white p-4" />
           ))}
         </div>
       )}
 
-      {/* Empty State when no notifications have been sent yet */}
+      {/* Empty State */}
       {data && s && s.totalAlerts === 0 && (
         <div className="rounded-lg border border-[#d9dee6] bg-white p-8 text-center">
           <BarChart3 className="mx-auto h-7 w-7 text-[#8a93a6]" />
-          <h3 className="mt-2.5 text-sm font-bold text-[#141a26]">No Sent Alerts Logged Yet</h3>
+          <h3 className="mt-2.5 text-sm font-bold text-[#141a26]">No Recommended Stocks or Options Logged Yet</h3>
           <p className="mx-auto mt-1 max-w-md text-xs text-[#6b7385]">
-            Once Vin&apos;s Market triggers Equity, ORB/VWAP, Index Option, or Stock Option notifications, every alert is saved in your session journal and automatically re-analyzed on 1 lot here and at 3:35 PM IST.
+            Tap <strong>Scan &amp; Log Now</strong> to audit qualifying Stocks, 15m ORB, Index Options, and Stock Options with real intraday SL, T1 &amp; T2 hit times and sideways Re-Entry detection.
           </p>
           <button
+            type="button"
             onClick={handleScanAndAnalyze}
             disabled={scanning}
-            className="mt-4 inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-[#2563eb] px-4 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60"
+            className="mt-4 inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-[#141a26] px-4 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
             {scanning ? 'Scanning Market…' : 'Scan Market Now & Log Signals'}
@@ -252,12 +345,71 @@ export function PostMarketAnalysisPanel({
         </div>
       )}
 
-      {/* Scorecard KPIs */}
+      {/* TOP HEAD COUNTS & 1-LOT SCORECARD */}
       {data && s && s.totalAlerts > 0 && (
         <>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+            {/* 1. Total Recommended */}
             <div className="rounded-lg border border-[#d9dee6] bg-white p-3.5">
-              <div className="text-[11px] font-semibold text-[#6b7385]">NET 1-LOT P&amp;L</div>
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#6b7385]">
+                Total Recommended
+              </div>
+              <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
+                <span className="text-2xl font-bold text-[#141a26]">{s.uniqueInstruments}</span>
+                <span className="text-xs font-semibold text-[#6b7385]">({s.totalAlerts} rows)</span>
+              </div>
+              <div className="mt-1 font-mono text-[11px] text-[#525b6e] tabular-nums">
+                Stk {s.stocksCount} · Opt {s.optionsCount}
+                {s.reentryCount > 0 ? ` · ${s.reentryCount} Re-Entry` : ''}
+              </div>
+            </div>
+
+            {/* 2. Succeeded */}
+            <div className="rounded-lg border border-[#d9dee6] bg-white p-3.5">
+              <div className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-[#17603a]">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Succeeded
+              </div>
+              <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-[#1b8a4b]">
+                {s.succeededCount}
+              </div>
+              <div className="mt-1 font-mono text-[11px] text-[#525b6e] tabular-nums">
+                Stk {s.succeededStocks} · Opt {s.succeededOptions} · {s.targetsHit} Tgt Hit
+              </div>
+            </div>
+
+            {/* 3. Failed */}
+            <div className="rounded-lg border border-[#d9dee6] bg-white p-3.5">
+              <div className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-[#b42336]">
+                <XCircle className="h-3.5 w-3.5" />
+                Failed
+              </div>
+              <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-[#c93348]">
+                {s.failedCount}
+              </div>
+              <div className="mt-1 font-mono text-[11px] text-[#525b6e] tabular-nums">
+                Stk {s.failedStocks} · Opt {s.failedOptions} · {s.slHit} SL Hit
+              </div>
+            </div>
+
+            {/* 4. Win Rate & Open/Flat */}
+            <div className="rounded-lg border border-[#d9dee6] bg-white p-3.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#6b7385]">
+                Win Rate &amp; Flat
+              </div>
+              <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-[#141a26]">
+                {s.winRate.toFixed(0)}%
+              </div>
+              <div className="mt-1 font-mono text-[11px] text-[#525b6e] tabular-nums">
+                Open/Flat {s.openFlatCount} · PF {s.profitFactor != null ? `${s.profitFactor.toFixed(2)}x` : '—'}
+              </div>
+            </div>
+
+            {/* 5. Net 1-Lot P&L */}
+            <div className="col-span-2 rounded-lg border border-[#d9dee6] bg-white p-3.5 sm:col-span-1">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#6b7385]">
+                Net 1-Lot P&amp;L
+              </div>
               <div
                 className={`mt-1 font-mono text-2xl font-bold tabular-nums ${
                   s.totalOneLotPnl > 0
@@ -269,186 +421,347 @@ export function PostMarketAnalysisPanel({
               >
                 {fmtSignedInr(s.totalOneLotPnl)}
               </div>
-              <div className="mt-1 font-mono text-[11px] text-[#6b7385] tabular-nums">
-                Avg {fmtSignedInr(s.avgPnlPerTrade)} / alert
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-[#d9dee6] bg-white p-3.5">
-              <div className="text-[11px] font-semibold text-[#6b7385]">WIN RATE &amp; ACCURACY</div>
-              <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-[#141a26]">
-                {s.winRate.toFixed(0)}%
-              </div>
-              <div className="mt-1 flex items-center gap-2 font-mono text-[11px] tabular-nums">
-                <span className="font-semibold text-[#1b8a4b]">{s.winners}W</span>
-                <span className="font-semibold text-[#c93348]">{s.losers}L</span>
-                <span className="text-[#6b7385]">{s.flat}F</span>
-                <span className="text-[#6b7385]">· {s.targetsHit} Tgt / {s.slHit} SL</span>
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-[#d9dee6] bg-white p-3.5">
-              <div className="text-[11px] font-semibold text-[#6b7385]">PROFIT FACTOR (1 LOT)</div>
-              <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-[#141a26]">
-                {s.profitFactor != null ? `${s.profitFactor.toFixed(2)}x` : '—'}
-              </div>
               <div className="mt-1 font-mono text-[10.5px] tabular-nums text-[#525b6e]">
                 <span className="text-[#1b8a4b]">+₹{s.grossProfit.toLocaleString('en-IN')}</span>
                 {' / '}
                 <span className="text-[#c93348]">-₹{s.grossLoss.toLocaleString('en-IN')}</span>
               </div>
             </div>
-
-            <div className="rounded-lg border border-[#d9dee6] bg-white p-3.5">
-              <div className="text-[11px] font-semibold text-[#6b7385]">BEST / WORST (1 LOT)</div>
-              {s.bestTrade && (
-                <div className="mt-1 flex items-baseline justify-between gap-2 font-mono text-xs tabular-nums">
-                  <span className="truncate font-semibold text-[#141a26]">{s.bestTrade.label}</span>
-                  <span className="shrink-0 font-bold text-[#1b8a4b]">{fmtSignedInr(s.bestTrade.pnl)}</span>
-                </div>
-              )}
-              {s.worstTrade && (
-                <div className="mt-1 flex items-baseline justify-between gap-2 font-mono text-xs tabular-nums">
-                  <span className="truncate font-semibold text-[#141a26]">{s.worstTrade.label}</span>
-                  <span className="shrink-0 font-bold text-[#c93348]">{fmtSignedInr(s.worstTrade.pnl)}</span>
-                </div>
-              )}
-            </div>
           </div>
 
-          {/* Category Performance Breakdown */}
-          {data.byCategory.length > 0 && (
-            <div className="rounded-lg border border-[#d9dee6] bg-white p-4">
-              <h3 className="font-display text-lg font-bold text-[#141a26]">
-                1-LOT PERFORMANCE BY SIGNAL TYPE
-              </h3>
-              <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                {data.byCategory.map((cat) => (
-                  <div
-                    key={cat.key}
-                    className="flex items-center justify-between rounded-md border border-[#eef1f5] bg-[#f8f9fb] px-3 py-2.5"
-                  >
-                    <div>
-                      <div className="text-xs font-bold text-[#141a26]">{cat.label}</div>
-                      <div className="font-mono text-[10.5px] text-[#6b7385]">
-                        {cat.trades} alerts · {cat.wins}W/{cat.losses}L ({cat.winRate.toFixed(0)}%)
-                      </div>
-                    </div>
-                    <div
-                      className={`font-mono text-xs font-bold tabular-nums ${
-                        cat.netPnl > 0 ? 'text-[#1b8a4b]' : cat.netPnl < 0 ? 'text-[#c93348]' : 'text-[#525b6e]'
-                      }`}
-                    >
-                      {fmtSignedInr(cat.netPnl)}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Individual Alert 1-Lot Audit Table */}
+          {/* FULL TABULAR LIST ORDERED BY STOCK WITH PER-STOCK AVERAGE ROW */}
           <div className="overflow-hidden rounded-lg border border-[#d9dee6] bg-white">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#eef1f5] px-4 py-3">
               <div>
                 <h3 className="font-display text-lg font-bold text-[#141a26]">
-                  ALERT-BY-ALERT 1-LOT AUDIT ({filteredTrades.length})
+                  STOCK-BY-STOCK AUDIT TABLE ({filteredTrades.length} rows
+                  {groupAverages.size > 0 ? ` · ${groupAverages.size} multi-entry averages` : ''})
                 </h3>
                 <p className="text-[11px] text-[#6b7385]">
-                  Tap any row to open the symbol&apos;s chart and inspect post-alert price action
+                  Rows are ordered by stock/option. When SL hits first, Targets show —; if price later returns to Open, a Re-Entry row appears directly underneath with an Average calculation row.
                 </p>
               </div>
             </div>
 
             {filteredTrades.length === 0 ? (
-              <div className="p-6 text-center text-xs text-[#6b7385]">
-                No trades match your selected filter.
+              <div className="p-8 text-center text-xs text-[#6b7385]">
+                No recommendations match your active filters.
               </div>
             ) : (
-              <div className="divide-y divide-[#eef1f5]">
-                {filteredTrades.map((t) => (
-                  <button
-                    key={t.alertId}
-                    type="button"
-                    onClick={() => onSelectSymbol(t.sym, '5m')}
-                    className="flex w-full flex-col gap-2 px-4 py-3 text-left transition-colors hover:bg-[#f4f7fc] sm:flex-row sm:items-center sm:justify-between"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                        <span
-                          className={`font-mono font-bold ${
-                            t.side === 'BUY' ? 'text-[#1b8a4b]' : 'text-[#c93348]'
+              <>
+                {/* Desktop / Tablet Full Data Table */}
+                <div className="hidden overflow-x-auto md:block">
+                  <table className="w-full border-collapse text-left">
+                    <thead>
+                      <tr className="border-b border-[#d9dee6] bg-[#f8f9fb] font-mono text-[10.5px] font-bold uppercase tracking-wider text-[#525b6e]">
+                        <th className="py-2.5 pl-4 pr-2">#</th>
+                        <th className="px-2.5 py-2.5">Time (IST)</th>
+                        <th className="px-2.5 py-2.5">Stock / Option</th>
+                        <th className="px-2.5 py-2.5 text-right">Open / Entry</th>
+                        <th className="px-2.5 py-2.5 text-right">SL &amp; Hit Time</th>
+                        <th className="px-2.5 py-2.5 text-right">Target 1 &amp; Time</th>
+                        <th className="px-2.5 py-2.5 text-right">Target 2 &amp; Time</th>
+                        <th className="px-2.5 py-2.5 text-right">Exit / Close</th>
+                        <th className="px-2.5 py-2.5 text-right">1-Lot P&amp;L</th>
+                        <th className="py-2.5 pl-2.5 pr-4 text-right">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#eef1f5] text-xs">
+                      {filteredTrades.map((t, idx) => {
+                        const next = filteredTrades[idx + 1];
+                        const isLastInStock = !next || next.contractLabel !== t.contractLabel;
+                        const avg = isLastInStock ? groupAverages.get(t.contractLabel) : undefined;
+
+                        return (
+                          <Fragment key={t.alertId}>
+                            <tr
+                              onClick={() => onSelectSymbol(t.sym, '5m')}
+                              className={`cursor-pointer transition-colors hover:bg-[#f4f7fc] ${
+                                t.isReentry ? 'bg-[#fbfcfe]' : ''
+                              }`}
+                            >
+                              <td className="py-2.5 pl-4 pr-2 font-mono text-[11px] text-[#6b7385] tabular-nums">
+                                {idx + 1}
+                              </td>
+                              <td className="px-2.5 py-2.5 font-mono text-[11px] text-[#525b6e] whitespace-nowrap tabular-nums">
+                                <div className="font-semibold text-[#141a26]">{t.recommendedAtIst}</div>
+                                {t.isReentry ? (
+                                  <div className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-bold text-[#2563eb]">
+                                    <RotateCcw className="h-2.5 w-2.5" />
+                                    Re-Entry
+                                  </div>
+                                ) : scope === 'all' ? (
+                                  <div className="text-[10px] text-[#8a93a6]">{t.dateIst}</div>
+                                ) : null}
+                              </td>
+                              <td className="px-2.5 py-2.5">
+                                <div className="flex items-center gap-1.5 whitespace-nowrap">
+                                  <span
+                                    className={`font-mono text-[11px] font-bold ${
+                                      t.side === 'BUY' ? 'text-[#1b8a4b]' : 'text-[#c93348]'
+                                    }`}
+                                  >
+                                    {t.side}
+                                  </span>
+                                  <span className="font-bold text-[#141a26]">{t.contractLabel}</span>
+                                </div>
+                                <div className="mt-0.5 font-mono text-[10px] text-[#6b7385] tabular-nums">
+                                  {t.instrumentType === 'INDEX_OPT'
+                                    ? 'Index Opt'
+                                    : t.instrumentType === 'STOCK_OPT'
+                                      ? 'Stock Opt'
+                                      : t.category === 'ORB_VWAP'
+                                        ? 'ORB/VWAP'
+                                        : t.category === 'SWING_VCP'
+                                          ? 'Swing VCP'
+                                          : 'Equity'}{' '}
+                                  · Lot {t.lotSize}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2.5 text-right font-mono font-semibold text-[#141a26] whitespace-nowrap tabular-nums">
+                                {fmtInr(t.entryPrice)}
+                              </td>
+                              <td className="px-2.5 py-2.5 text-right font-mono whitespace-nowrap tabular-nums">
+                                <div className="text-[#141a26]">{fmtInr(t.stopLoss)}</div>
+                                {t.slHitTime ? (
+                                  <div className="mt-0.5 inline-flex items-center gap-0.5 text-[10.5px] font-bold text-[#c93348]">
+                                    <Clock className="h-2.5 w-2.5" />
+                                    {t.slHitTime}
+                                  </div>
+                                ) : (
+                                  <div className="text-[10px] text-[#9aa3b2]">—</div>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2.5 text-right font-mono whitespace-nowrap tabular-nums">
+                                <div className={t.slHitTime ? 'text-[#9aa3b2]' : 'text-[#141a26]'}>
+                                  {fmtInr(t.target1)}
+                                </div>
+                                {t.t1HitTime && !t.slHitTime ? (
+                                  <div className="mt-0.5 inline-flex items-center gap-0.5 text-[10.5px] font-bold text-[#1b8a4b]">
+                                    <Clock className="h-2.5 w-2.5" />
+                                    {t.t1HitTime}
+                                  </div>
+                                ) : (
+                                  <div className="text-[10px] text-[#9aa3b2]">—</div>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2.5 text-right font-mono whitespace-nowrap tabular-nums">
+                                <div className={t.slHitTime ? 'text-[#9aa3b2]' : 'text-[#141a26]'}>
+                                  {fmtInr(t.target2)}
+                                </div>
+                                {t.t2HitTime && !t.slHitTime ? (
+                                  <div className="mt-0.5 inline-flex items-center gap-0.5 text-[10.5px] font-bold text-[#17603a]">
+                                    <Clock className="h-2.5 w-2.5" />
+                                    {t.t2HitTime}
+                                  </div>
+                                ) : (
+                                  <div className="text-[10px] text-[#9aa3b2]">—</div>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2.5 text-right font-mono whitespace-nowrap tabular-nums">
+                                <div className="font-semibold text-[#141a26]">{fmtInr(t.exitPrice)}</div>
+                                {Math.abs(t.currentPrice - t.exitPrice) > 0.05 && (
+                                  <div className="text-[10px] text-[#6b7385]">Close {fmtInr(t.currentPrice)}</div>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2.5 text-right font-mono whitespace-nowrap tabular-nums">
+                                <div
+                                  className={`font-bold ${
+                                    t.oneLotPnl > 0
+                                      ? 'text-[#1b8a4b]'
+                                      : t.oneLotPnl < 0
+                                        ? 'text-[#c93348]'
+                                        : 'text-[#525b6e]'
+                                  }`}
+                                >
+                                  {fmtSignedInr(t.oneLotPnl)}
+                                </div>
+                                <div className="text-[10px] text-[#6b7385]">
+                                  {t.pctMove >= 0 ? '+' : ''}
+                                  {t.pctMove.toFixed(1)}%
+                                </div>
+                              </td>
+                              <td className="py-2.5 pl-2.5 pr-4 text-right whitespace-nowrap">
+                                <span className={`inline-flex items-center gap-1 text-[11px] ${outcomeTextClass(t.outcome)}`}>
+                                  {isSucceededOutcome(t) ? (
+                                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                  ) : isFailedOutcome(t) ? (
+                                    <XCircle className="h-3.5 w-3.5 shrink-0" />
+                                  ) : (
+                                    <MinusCircle className="h-3.5 w-3.5 shrink-0" />
+                                  )}
+                                  {t.outcomeLabel}
+                                </span>
+                              </td>
+                            </tr>
+
+                            {/* Per-Stock Average Row placed directly underneath multi-entry stocks */}
+                            {avg && (
+                              <tr className="bg-[#f3f6fa] font-mono text-[11px] tabular-nums">
+                                <td className="py-2 pl-4 pr-2 text-[#6b7385]">↳</td>
+                                <td className="px-2.5 py-2 font-bold text-[#141a26] whitespace-nowrap">
+                                  AVG ({avg.rowCount} rows)
+                                </td>
+                                <td className="px-2.5 py-2 font-semibold text-[#525b6e] whitespace-nowrap">
+                                  {t.contractLabel} Average ({avg.wins}W / {avg.losses}L)
+                                </td>
+                                <td className="px-2.5 py-2 text-right font-semibold text-[#141a26] whitespace-nowrap">
+                                  Avg {fmtInr(avg.avgEntry)}
+                                </td>
+                                <td colSpan={3} className="px-2.5 py-2 text-right text-[#525b6e] whitespace-nowrap">
+                                  Combined 1-Lot Net:{' '}
+                                  <strong className={avg.netPnl >= 0 ? 'text-[#1b8a4b]' : 'text-[#c93348]'}>
+                                    {fmtSignedInr(avg.netPnl)}
+                                  </strong>
+                                </td>
+                                <td className="px-2.5 py-2 text-right font-semibold text-[#141a26] whitespace-nowrap">
+                                  Avg {fmtInr(avg.avgExit)}
+                                </td>
+                                <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                                  <span
+                                    className={`font-bold ${
+                                      avg.avgPnl >= 0 ? 'text-[#1b8a4b]' : 'text-[#c93348]'
+                                    }`}
+                                  >
+                                    {fmtSignedInr(avg.avgPnl)}
+                                  </span>
+                                  <div className="text-[10px] text-[#6b7385]">
+                                    avg ({avg.avgPct >= 0 ? '+' : ''}
+                                    {avg.avgPct.toFixed(1)}%)
+                                  </div>
+                                </td>
+                                <td className="py-2 pl-2.5 pr-4 text-right text-[10.5px] font-bold text-[#141a26] whitespace-nowrap">
+                                  Per-Trade Avg
+                                </td>
+                              </tr>
+                            )}
+                          </Fragment>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Mobile Responsive Compact Ledger */}
+                <div className="divide-y divide-[#eef1f5] md:hidden">
+                  {filteredTrades.map((t, idx) => {
+                    const next = filteredTrades[idx + 1];
+                    const isLastInStock = !next || next.contractLabel !== t.contractLabel;
+                    const avg = isLastInStock ? groupAverages.get(t.contractLabel) : undefined;
+
+                    return (
+                      <div key={t.alertId}>
+                        <button
+                          type="button"
+                          onClick={() => onSelectSymbol(t.sym, '5m')}
+                          className={`w-full px-3.5 py-3 text-left transition-colors hover:bg-[#f4f7fc] ${
+                            t.isReentry ? 'bg-[#fbfcfe]' : ''
                           }`}
                         >
-                          {t.side}
-                        </span>
-                        <span className="font-bold text-[#141a26]">{t.contractLabel}</span>
-                        <span className="rounded border border-[#e5e9f0] bg-[#f8f9fb] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#525b6e]">
-                          1 Lot = {t.lotSize}
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold ${outcomeBadgeClass(
-                            t.outcome
-                          )}`}
-                        >
-                          {t.oneLotPnl > 0 ? (
-                            <CheckCircle2 className="h-3 w-3" />
-                          ) : t.oneLotPnl < 0 ? (
-                            <XCircle className="h-3 w-3" />
-                          ) : null}
-                          {t.outcomeLabel}
-                        </span>
-                        <span className="font-mono text-[10.5px] text-[#6b7385]">· {fmtIstTime(t.time)}</span>
-                      </div>
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                <span className="font-mono text-[10.5px] text-[#8a93a6]">#{idx + 1}</span>
+                                <span
+                                  className={`font-mono font-bold ${
+                                    t.side === 'BUY' ? 'text-[#1b8a4b]' : 'text-[#c93348]'
+                                  }`}
+                                >
+                                  {t.side}
+                                </span>
+                                <span className="font-bold text-[#141a26] truncate">{t.contractLabel}</span>
+                                {t.isReentry && (
+                                  <span className="inline-flex items-center gap-0.5 font-mono text-[10px] font-bold text-[#2563eb]">
+                                    <RotateCcw className="h-2.5 w-2.5" />
+                                    Re-Entry
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 font-mono text-[10.5px] text-[#6b7385] tabular-nums">
+                                {t.recommendedAtIst} · Lot {t.lotSize} · Exit {fmtInr(t.exitPrice)}
+                              </div>
+                            </div>
 
-                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] tabular-nums text-[#374151]">
-                        <span>
-                          Entry <strong>{fmtInr(t.entryPrice)}</strong> → Close/Now{' '}
-                          <strong>{fmtInr(t.exitPrice)}</strong>
-                        </span>
-                        <span className="text-[#6b7385]">
-                          SL {fmtInr(t.stopLoss)} · T1 {fmtInr(t.target1)}
-                        </span>
-                        {t.priceMode === 'delta_estimated' && (
-                          <span className="text-[10px] text-[#6b7385]">(Δ-estimated option move)</span>
+                            <div className="shrink-0 text-right font-mono tabular-nums">
+                              <div
+                                className={`text-sm font-bold ${
+                                  t.oneLotPnl > 0
+                                    ? 'text-[#1b8a4b]'
+                                    : t.oneLotPnl < 0
+                                      ? 'text-[#c93348]'
+                                      : 'text-[#525b6e]'
+                                }`}
+                              >
+                                {fmtSignedInr(t.oneLotPnl)}
+                              </div>
+                              <div className={`text-[10.5px] ${outcomeTextClass(t.outcome)}`}>
+                                {t.outcomeLabel}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="mt-2 grid grid-cols-4 gap-2 border-t border-[#f1f3f7] pt-2 font-mono text-[10.5px] tabular-nums">
+                            <div>
+                              <div className="text-[9.5px] uppercase text-[#8a93a6]">Open</div>
+                              <div className="font-semibold text-[#141a26]">{fmtInr(t.entryPrice)}</div>
+                            </div>
+                            <div>
+                              <div className="text-[9.5px] uppercase text-[#8a93a6]">SL</div>
+                              <div className="text-[#141a26]">{fmtInr(t.stopLoss)}</div>
+                              {t.slHitTime && (
+                                <div className="text-[9.5px] font-bold text-[#c93348]">{t.slHitTime}</div>
+                              )}
+                            </div>
+                            <div>
+                              <div className="text-[9.5px] uppercase text-[#8a93a6]">Target 1</div>
+                              <div className={t.slHitTime ? 'text-[#9aa3b2]' : 'text-[#141a26]'}>
+                                {fmtInr(t.target1)}
+                              </div>
+                              {t.t1HitTime && !t.slHitTime && (
+                                <div className="text-[9.5px] font-bold text-[#1b8a4b]">{t.t1HitTime}</div>
+                              )}
+                            </div>
+                            <div>
+                              <div className="text-[9.5px] uppercase text-[#8a93a6]">Target 2</div>
+                              <div className={t.slHitTime ? 'text-[#9aa3b2]' : 'text-[#141a26]'}>
+                                {fmtInr(t.target2)}
+                              </div>
+                              {t.t2HitTime && !t.slHitTime && (
+                                <div className="text-[9.5px] font-bold text-[#17603a]">{t.t2HitTime}</div>
+                              )}
+                            </div>
+                          </div>
+                        </button>
+
+                        {avg && (
+                          <div className="border-t border-[#d9dee6] bg-[#f3f6fa] px-3.5 py-2 font-mono text-[11px] tabular-nums">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-[#141a26]">
+                                ↳ {t.contractLabel} AVG ({avg.rowCount} rows · {avg.wins}W/{avg.losses}L)
+                              </span>
+                              <span className={`font-bold ${avg.avgPnl >= 0 ? 'text-[#1b8a4b]' : 'text-[#c93348]'}`}>
+                                Avg {fmtSignedInr(avg.avgPnl)}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#525b6e]">
+                              <span>
+                                Avg Open {fmtInr(avg.avgEntry)} → Avg Exit {fmtInr(avg.avgExit)} ({avg.avgPct >= 0 ? '+' : ''}
+                                {avg.avgPct.toFixed(1)}%)
+                              </span>
+                              <span>
+                                Net{' '}
+                                <strong className={avg.netPnl >= 0 ? 'text-[#1b8a4b]' : 'text-[#c93348]'}>
+                                  {fmtSignedInr(avg.netPnl)}
+                                </strong>
+                              </span>
+                            </div>
+                          </div>
                         )}
                       </div>
-
-                      <p className="mt-1 text-[11px] text-[#6b7385]">{t.verdictNote}</p>
-                    </div>
-
-                    <div className="shrink-0 text-left font-mono tabular-nums sm:text-right">
-                      <div
-                        className={`text-sm font-bold ${
-                          t.oneLotPnl > 0
-                            ? 'text-[#1b8a4b]'
-                            : t.oneLotPnl < 0
-                              ? 'text-[#c93348]'
-                              : 'text-[#525b6e]'
-                        }`}
-                      >
-                        {fmtSignedInr(t.oneLotPnl)}
-                      </div>
-                      <div
-                        className={`text-[11px] font-semibold ${
-                          t.pctMove > 0
-                            ? 'text-[#1b8a4b]'
-                            : t.pctMove < 0
-                              ? 'text-[#c93348]'
-                              : 'text-[#6b7385]'
-                        }`}
-                      >
-                        {t.pctMove >= 0 ? '+' : ''}
-                        {t.pctMove.toFixed(2)}% ({t.pointsMove >= 0 ? '+' : ''}
-                        {t.pointsMove.toFixed(1)} pts)
-                      </div>
-                      <div className="text-[10px] text-[#6b7385]">
-                        1-Lot Cap ₹{t.oneLotCapital.toLocaleString('en-IN')}
-                      </div>
-                    </div>
-                  </button>
-                ))}
-              </div>
+                    );
+                  })}
+                </div>
+              </>
             )}
           </div>
         </>

@@ -80,9 +80,9 @@ export function OptionSignalsPanel({
 
         {/* Filter Controls */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#eef1f5] pt-3">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex max-w-full flex-wrap items-center gap-2">
             {/* Segment */}
-            <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
+            <div className="flex max-w-full items-center overflow-x-auto no-scrollbar rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
               {([
                 ['ALL', `All (${data?.counts.total ?? 0})`],
                 ['INDEX', `Index (${data?.counts.index ?? 0})`],
@@ -91,7 +91,7 @@ export function OptionSignalsPanel({
                 <button
                   key={val}
                   onClick={() => setSegmentFilter(val)}
-                  className={`min-h-[34px] rounded px-2.5 text-xs font-semibold transition-colors ${
+                  className={`min-h-[34px] rounded px-2.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                     segmentFilter === val ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
                   }`}
                 >
@@ -106,7 +106,7 @@ export function OptionSignalsPanel({
                 <button
                   key={val}
                   onClick={() => setActionFilter(val)}
-                  className={`min-h-[34px] rounded px-2.5 font-mono text-xs font-semibold transition-colors ${
+                  className={`min-h-[34px] rounded px-2.5 font-mono text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                     actionFilter === val ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
                   }`}
                 >
@@ -121,7 +121,7 @@ export function OptionSignalsPanel({
                 <button
                   key={val}
                   onClick={() => setTypeFilter(val)}
-                  className={`min-h-[34px] rounded px-2.5 font-mono text-xs font-semibold transition-colors ${
+                  className={`min-h-[34px] rounded px-2.5 font-mono text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                     typeFilter === val ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
                   }`}
                 >
@@ -174,22 +174,20 @@ export function OptionSignalsPanel({
                   {/* Card Top Row */}
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                         <span
-                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[11px] font-bold ${
-                            isBuy
-                              ? 'bg-[#e8f6ee] text-[#17603a]'
-                              : 'bg-[#fdecef] text-[#b42336]'
+                          className={`inline-flex items-center gap-1 font-mono text-xs font-bold ${
+                            isBuy ? 'text-[#1b8a4b]' : 'text-[#c93348]'
                           }`}
                         >
-                          {isBuy ? <TrendingUp className="h-3 w-3" /> : <TrendingDown className="h-3 w-3" />}
+                          {isBuy ? <TrendingUp className="h-3.5 w-3.5" /> : <TrendingDown className="h-3.5 w-3.5" />}
                           {sig.action} {sig.optionType}
                         </span>
                         <span className="font-mono text-sm font-bold text-[#141a26]">
                           {sig.contractLabel}
                         </span>
-                        <span className="rounded border border-[#e5e9f0] bg-[#f8f9fb] px-1.5 py-0.5 text-[10px] font-semibold text-[#525b6e]">
-                          {sig.segment === 'INDEX' ? 'INDEX OPT' : 'STOCK OPT'}
+                        <span className="font-mono text-[10.5px] font-semibold text-[#6b7385]">
+                          · {sig.segment === 'INDEX' ? 'Index Opt' : 'Stock Opt'}
                         </span>
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#6b7385]">
@@ -206,10 +204,8 @@ export function OptionSignalsPanel({
 
                     <div className="shrink-0 text-right">
                       <span
-                        className={`inline-block rounded px-2 py-0.5 font-mono text-[10px] font-bold ${
-                          sig.conviction === 'HIGH'
-                            ? 'bg-[#141a26] text-white'
-                            : 'bg-[#eef1f5] text-[#525b6e]'
+                        className={`font-mono text-[11px] font-bold ${
+                          sig.conviction === 'HIGH' ? 'text-[#141a26]' : 'text-[#6b7385]'
                         }`}
                       >
                         {sig.conviction}
@@ -221,7 +217,7 @@ export function OptionSignalsPanel({
                   </div>
 
                   {/* Entry / SL / T1 / T2 Levels */}
-                  <div className="mt-3 grid grid-cols-4 gap-2 rounded-md border border-[#eef1f5] bg-[#f8f9fb] p-2.5 font-mono tabular-nums">
+                  <div className="mt-3 grid grid-cols-2 gap-2.5 border-y border-[#eef1f5] py-2.5 font-mono tabular-nums sm:grid-cols-4">
                     <div>
                       <div className="text-[10px] font-sans font-semibold text-[#6b7385]">Entry</div>
                       <div className="text-xs font-bold text-[#141a26]">₹{sig.entryPrice.toFixed(1)}</div>

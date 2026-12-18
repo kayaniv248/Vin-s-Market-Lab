@@ -531,7 +531,11 @@ export type PostMarketOutcome = 'TARGET_2' | 'TARGET_1' | 'PROFIT' | 'SL_HIT' | 
 
 export interface PostMarketTradeAudit {
   alertId: string;
+  parentAlertId?: string;
+  legNumber: number;
+  isReentry: boolean;
   time: string;
+  recommendedAtIst: string;
   dateIst: string;
   sym: string;
   name: string;
@@ -547,6 +551,9 @@ export interface PostMarketTradeAudit {
   stopLoss: number;
   target1: number;
   target2: number;
+  slHitTime: string | null;
+  t1HitTime: string | null;
+  t2HitTime: string | null;
   currentPrice: number;
   dayHigh: number | null;
   dayLow: number | null;
@@ -559,8 +566,24 @@ export interface PostMarketTradeAudit {
   outcome: PostMarketOutcome;
   outcomeLabel: string;
   verdictNote: string;
-  priceMode: 'live_quote' | 'delta_estimated';
+  priceMode: 'live_quote' | 'intraday_candle' | 'delta_estimated';
   title: string;
+}
+
+export interface PostMarketStockAverage {
+  contractLabel: string;
+  sym: string;
+  side: AlertSide;
+  rowCount: number;
+  wins: number;
+  losses: number;
+  flat: number;
+  lotSize: number;
+  avgEntryPrice: number;
+  avgExitPrice: number;
+  avgPctMove: number;
+  avgOneLotPnl: number;
+  totalOneLotPnl: number;
 }
 
 export interface PostMarketCategorySummary {
@@ -580,6 +603,17 @@ export interface PostMarketAnalysisResponse {
   source: BrokerId;
   summary: {
     totalAlerts: number;
+    uniqueInstruments: number;
+    reentryCount: number;
+    stocksCount: number;
+    optionsCount: number;
+    succeededCount: number;
+    failedCount: number;
+    openFlatCount: number;
+    succeededStocks: number;
+    failedStocks: number;
+    succeededOptions: number;
+    failedOptions: number;
     winners: number;
     losers: number;
     flat: number;
@@ -595,6 +629,7 @@ export interface PostMarketAnalysisResponse {
     worstTrade: { label: string; pnl: number; pct: number } | null;
   };
   byCategory: PostMarketCategorySummary[];
+  stockAverages: PostMarketStockAverage[];
   trades: PostMarketTradeAudit[];
   lastReportSentAt: string | null;
 }

@@ -8,6 +8,7 @@ import type {
   OptionUnderlyingItem,
 } from '../types/market';
 import { fmtAgo, fmtInr } from '../utils/format';
+import { getClientPrefs } from '../utils/prefs';
 import { OptionSignalsPanel } from './OptionSignalsPanel';
 import { OptionStraddlePanel } from './OptionStraddlePanel';
 import { FNO_LOT_SIZES, RiskCalculator } from './RiskCalculator';
@@ -85,7 +86,7 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
   const [expiry, setExpiry] = useState<string>('');
   const [straddleExpiries, setStraddleExpiries] = useState<string[]>([]);
   const [straddleRefreshTick, setStraddleRefreshTick] = useState(0);
-  const [windowSize, setWindowSize] = useState<number>(10);
+  const [windowSize, setWindowSize] = useState<number>(() => getClientPrefs().defaultStrikeWindow);
   const [data, setData] = useState<OptionChainResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -261,12 +262,12 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center rounded-md border border-[#d9dee6] bg-white p-0.5">
+        <div className="flex max-w-full flex-wrap items-center gap-2">
+          <div className="flex max-w-full items-center overflow-x-auto no-scrollbar rounded-md border border-[#d9dee6] bg-white p-0.5">
             <button
               type="button"
               onClick={() => setViewMode('signals')}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'signals' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
               }`}
             >
@@ -276,7 +277,7 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
             <button
               type="button"
               onClick={() => setViewMode('straddle')}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'straddle' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
               }`}
             >
@@ -286,7 +287,7 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
             <button
               type="button"
               onClick={() => setViewMode('chain')}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'chain' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
               }`}
             >
@@ -364,7 +365,7 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
       <div className="rounded-lg border border-[#d9dee6] bg-white p-3">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           {/* Index Tabs (single clean segmented row) */}
-          <div className="flex items-center gap-1 overflow-x-auto rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
+          <div className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
             {INDEX_SYMBOLS.map((idx) => {
               const active = sym === idx;
               return (

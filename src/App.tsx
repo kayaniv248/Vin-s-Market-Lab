@@ -7,11 +7,12 @@ import { SectorMapView } from './components/SectorMapView';
 import { OptionChainView } from './components/OptionChainView';
 import { SwingLabView } from './components/SwingLabView';
 import { AlertsView } from './components/AlertsView';
-import { SettingsView } from './components/SettingsView';
+import { SettingsView, type SettingsTab } from './components/SettingsView';
 import { StockDetailModal } from './components/StockDetailModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { fmtInr, fmtPct, moveTone } from './utils/format';
+import { getClientPrefs } from './utils/prefs';
 import { playAlertChime } from './utils/sound';
 
 type Tab = 'smart' | 'pulse' | 'sector' | 'options' | 'lab' | 'alerts' | 'settings';
@@ -29,12 +30,13 @@ const VALID_TABS: readonly Tab[] = ['smart', 'pulse', 'sector', 'options', 'lab'
 function getInitialTab(): Tab {
   if (typeof window === 'undefined') return 'smart';
   const param = new URLSearchParams(window.location.search).get('tab');
-  return param && (VALID_TABS as readonly string[]).includes(param) ? (param as Tab) : 'smart';
+  if (param && (VALID_TABS as readonly string[]).includes(param)) return param as Tab;
+  return getClientPrefs().defaultTab;
 }
 
 export default function App() {
   const [tab, setTab] = useState<Tab>(getInitialTab);
-  const [settingsSection, setSettingsSection] = useState<'broker' | 'telegram'>('broker');
+  const [settingsSection, setSettingsSection] = useState<SettingsTab>('broker');
   const [smData, setSmData] = useState<SmartMoneySnapshot | null>(null);
   const [smLoading, setSmLoading] = useState(true);
   const [smError, setSmError] = useState<string | null>(null);
@@ -186,20 +188,20 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#edf0f3] pb-16 text-[#141a26] md:pb-0">
+    <div className="min-h-screen bg-[#edf0f3] pb-16 text-[#141a26] lg:pb-0">
       {/* Clean 3-Zone Top Bar */}
       <header className="sticky top-0 z-30 border-b border-[#d9dee6] bg-white">
-        <div className="mx-auto flex h-14 max-w-[1400px] items-center justify-between gap-4 px-3 sm:gap-8 sm:px-6">
+        <div className="mx-auto flex h-12 max-w-[1400px] items-center justify-between gap-4 px-3 sm:gap-8 sm:px-6 lg:h-14">
           {/* Zone 1: Wordmark */}
           <button
             onClick={() => setTab('smart')}
-            className="font-display text-2xl font-bold tracking-tight text-[#141a26] whitespace-nowrap shrink-0"
+            className="font-display text-xl font-bold tracking-tight text-[#141a26] whitespace-nowrap shrink-0 sm:text-2xl"
           >
             Vin&apos;s <span className="text-[#1b8a4b]">Market</span>
           </button>
 
-          {/* Zone 2: Desktop Single-Line Navigation Links (Android/mobile uses bottom bar below) */}
-          <nav className="hidden md:flex items-center gap-5" aria-label="Primary">
+          {/* Zone 2: Desktop Single-Line Navigation Links (mobile/tablet uses bottom bar below) */}
+          <nav className="hidden lg:flex items-center gap-5" aria-label="Primary">
             {([
               ['smart', 'Smart Money'],
               ['pulse', 'Pulse'],
@@ -230,7 +232,7 @@ export default function App() {
             <PWAInstallButton />
             <button
               onClick={() => setSearchOpen(true)}
-              className="inline-flex min-h-[38px] items-center gap-2 rounded-md bg-[#141a26] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#263042] whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[36px] items-center gap-2 rounded-md bg-[#141a26] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#263042] whitespace-nowrap shrink-0 lg:min-h-[38px]"
               title="Search NSE stocks (Ctrl+K)"
             >
               <Search className="h-3.5 w-3.5" />
@@ -432,10 +434,10 @@ export default function App() {
         </div>
       )}
 
-      {/* Android / Mobile Native Bottom Navigation Bar */}
+      {/* Android / Mobile & Tablet Bottom Navigation Bar */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed inset-x-0 bottom-0 z-30 border-t border-[#d9dee6] bg-white pb-[env(safe-area-inset-bottom)] md:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 border-t border-[#d9dee6] bg-white pb-[env(safe-area-inset-bottom)] lg:hidden"
       >
         <div className="grid grid-cols-7">
           {([
@@ -453,20 +455,20 @@ export default function App() {
               <button
                 key={id}
                 onClick={() => setTab(id)}
-                className={`relative flex min-h-[56px] flex-col items-center justify-center gap-1 px-1 text-[10.5px] font-semibold transition-colors ${
+                className={`relative flex min-h-[50px] flex-col items-center justify-center gap-0.5 px-0.5 text-[10px] font-semibold tracking-tight transition-colors ${
                   active ? 'text-[#141a26]' : 'text-[#6b7385]'
                 }`}
               >
-                {active && <span className="absolute inset-x-3 top-0 h-0.5 rounded-full bg-[#1b8a4b]" />}
-                <span className="relative">
-                  <Icon className={`h-5 w-5 ${active ? 'text-[#1b8a4b]' : 'text-[#6b7385]'}`} />
+                {active && <span className="absolute inset-x-2.5 top-0 h-0.5 bg-[#1b8a4b]" />}
+                <span className="relative flex items-center justify-center">
+                  <Icon className={`h-[18px] w-[18px] ${active ? 'text-[#1b8a4b]' : 'text-[#6b7385]'}`} />
                   {alertCount > 0 && (
-                    <span className="absolute -right-2.5 -top-1.5 min-w-[16px] rounded-full bg-[#c93348] px-1 text-center font-mono text-[9px] font-bold leading-4 text-white">
+                    <span className="ml-0.5 font-mono text-[9px] font-bold text-[#c93348] tabular-nums">
                       {alertCount > 9 ? '9+' : alertCount}
                     </span>
                   )}
                 </span>
-                <span>{label}</span>
+                <span className="truncate max-w-full">{label}</span>
               </button>
             );
           })}

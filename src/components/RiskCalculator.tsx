@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Calculator, X } from 'lucide-react';
 import { fmtInr } from '../utils/format';
+import { getClientPrefs, saveClientPrefs } from '../utils/prefs';
 
 export interface RiskCalculatorProps {
   title: string;
@@ -14,8 +15,6 @@ export interface RiskCalculatorProps {
   onClose?: () => void;
 }
 
-const STORAGE_KEY = 'marketlab_risk_prefs_v1';
-
 // Standard NSE / BSE index F&O lot sizes (editable inside the calculator if exchange revises)
 export const FNO_LOT_SIZES: Record<string, number> = {
   NIFTY: 75,
@@ -24,22 +23,6 @@ export const FNO_LOT_SIZES: Record<string, number> = {
   MIDCPNIFTY: 120,
   SENSEX: 20,
 };
-
-function loadSavedPrefs(): { capital: number; riskPct: number } {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { capital: 100000, riskPct: 1 };
-    const parsed = JSON.parse(raw);
-    const capital = Number(parsed?.capital);
-    const riskPct = Number(parsed?.riskPct);
-    return {
-      capital: Number.isFinite(capital) && capital >= 1000 ? capital : 100000,
-      riskPct: Number.isFinite(riskPct) && riskPct > 0 && riskPct <= 25 ? riskPct : 1,
-    };
-  } catch {
-    return { capital: 100000, riskPct: 1 };
-  }
-}
 
 function r2(n: number): number {
   return Math.round(n * 100) / 100;
@@ -56,7 +39,7 @@ export function RiskCalculator({
   isOption = false,
   onClose,
 }: RiskCalculatorProps) {
-  const saved = useMemo(() => loadSavedPrefs(), []);
+  const saved = useMemo(() => getClientPrefs(), []);
   const inferredLot = defaultLotSize || FNO_LOT_SIZES[sym.toUpperCase()] || 1;
   const initialMode: 'equity' | 'fno' =
     defaultMode || (isOption || sym.toUpperCase() in FNO_LOT_SIZES ? 'fno' : 'equity');
@@ -95,11 +78,7 @@ export function RiskCalculator({
     const capital = Number(capitalStr);
     const riskPct = Number(riskPctStr);
     if (Number.isFinite(capital) && capital >= 1000 && Number.isFinite(riskPct) && riskPct > 0 && riskPct <= 25) {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({ capital, riskPct }));
-      } catch {
-        // ignore storage quota errors
-      }
+      saveClientPrefs({ capital, riskPct });
     }
   }, [capitalStr, riskPctStr]);
 

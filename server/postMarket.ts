@@ -4,27 +4,36 @@ import { fileURLToPath } from 'url';
 import type {
   AlertCategory,
   AlertInstrumentType,
+  Candle,
   PostMarketAnalysisResponse,
   PostMarketCategorySummary,
   PostMarketOutcome,
+  PostMarketStockAverage,
   PostMarketTradeAudit,
   TriggeredAlert,
 } from '../src/types/market.ts';
-import { getMarketStatus, getSmartMoneySnapshot } from './dataService.ts';
+import { fetchCandles, getMarketStatus, getSmartMoneySnapshot } from './dataService.ts';
 import { getOptionChain } from './options.ts';
 import { FALLBACK_FNO_LOTS } from './optionSignals.ts';
-import { getFnoLotSizeMap, isUpstoxConfigured } from './upstox.ts';
+import { getFnoLotSizeMap, getUpstoxToken, isUpstoxConfigured } from './upstox.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.resolve(__dirname, '..', 'data');
 const JOURNAL_FILE = path.join(DATA_DIR, 'alert-journal.json');
-const MAX_JOURNAL_ENTRIES = 250;
+const MAX_JOURNAL_ENTRIES = 1000;
 
 let journal: TriggeredAlert[] = [];
 let journalLoaded = false;
 let lastReportSentAt: string | null = null;
 let lastReportDateIst: string | null = null;
 let postMarketSchedulerStarted = false;
+
+interface CandleCacheEntry {
+  candles: Candle[];
+  ts: number;
+}
+const intradayCache = new Map<string, CandleCacheEntry>();
+const INTRADAY_CACHE_TTL_MS = 30_000;
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
@@ -44,6 +53,17 @@ function toIstDateStr(iso: string): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return getIstParts().dateStr;
   return new Date(ts + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function fmtIstHHMM(isoOrSec: string | number): string {
+  const ms = typeof isoOrSec === 'number' ? isoOrSec * 1000 : Date.parse(isoOrSec);
+  if (!Number.isFinite(ms)) return '—';
+  const ist = new Date(ms + 5.5 * 3600 * 1000);
+  return ist.toISOString().slice(11, 16);
+}
+
+function candleIstDate(unixSec: number): string {
+  return new Date((unixSec + 5.5 * 3600) * 1000).toISOString().slice(0, 10);
 }
 
 function loadJournalOnce() {
@@ -80,8 +100,16 @@ export function getJournalAlerts(): TriggeredAlert[] {
 
 export function recordAlertInJournal(alert: TriggeredAlert) {
   loadJournalOnce();
-  // Avoid duplicating the exact same alert id
-  if (journal.some((a) => a.id === alert.id)) return;
+  const label = alert.contractLabel || alert.sym;
+  if (
+    journal.some(
+      (a) =>
+        a.id === alert.id ||
+        (a.time === alert.time && (a.contractLabel || a.sym) === label && a.side === alert.side)
+    )
+  ) {
+    return;
+  }
   journal.unshift(alert);
   if (journal.length > MAX_JOURNAL_ENTRIES) {
     journal.length = MAX_JOURNAL_ENTRIES;
@@ -107,7 +135,6 @@ function inferInstrumentType(alert: TriggeredAlert): AlertInstrumentType {
 function defaultLotSizeFor(sym: string, ltp: number, lotMap: Map<string, number>): number {
   const official = lotMap.get(sym) || FALLBACK_FNO_LOTS[sym];
   if (official && official > 0) return official;
-  // Standard ₹1,00,000 equivalent cash equity lot for non-F&O symbols
   if (ltp > 0) return Math.max(1, Math.round(100_000 / ltp));
   return 100;
 }
@@ -122,13 +149,492 @@ function categoryBucketLabel(inst: AlertInstrumentType, cat: AlertCategory): { k
   return { key: 'MOMENTUM', label: 'Equity Momentum' };
 }
 
+function parseUpstoxCandleRows(raw: any[]): Candle[] {
+  const out: Candle[] = [];
+  for (let i = raw.length - 1; i >= 0; i--) {
+    const row = raw[i];
+    if (!Array.isArray(row)) continue;
+    const tMs = Date.parse(String(row[0]));
+    if (Number.isNaN(tMs)) continue;
+    const o = Number(row[1]);
+    const h = Number(row[2]);
+    const l = Number(row[3]);
+    const c = Number(row[4]);
+    const v = Number(row[5] || 0);
+    if (!Number.isFinite(c) || c <= 0) continue;
+    out.push({
+      time: Math.floor(tMs / 1000),
+      open: round2(Number.isFinite(o) ? o : c),
+      high: round2(Number.isFinite(h) ? h : c),
+      low: round2(Number.isFinite(l) ? l : c),
+      close: round2(c),
+      volume: Math.max(0, Math.round(v)),
+    });
+  }
+  out.sort((a, b) => a.time - b.time);
+  return out;
+}
+
+async function fetchOptionKeyCandles(instrumentKey: string, dateIst: string): Promise<Candle[]> {
+  if (!instrumentKey) return [];
+  const cacheKey = `opt:${instrumentKey}:${dateIst}`;
+  const cached = intradayCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < INTRADAY_CACHE_TTL_MS) {
+    return cached.candles;
+  }
+
+  const token = getUpstoxToken();
+  if (!token) return [];
+  const headers = { Accept: 'application/json', Authorization: `Bearer ${token}` };
+
+  if (dateIst === getIstParts().dateStr) {
+    try {
+      const url = `https://api.upstox.com/v2/historical-candle/intraday/${encodeURIComponent(instrumentKey)}/1minute`;
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+      if (res.ok) {
+        const json: any = await res.json();
+        const candles = parseUpstoxCandleRows(Array.isArray(json?.data?.candles) ? json.data.candles : []);
+        if (candles.length > 0) {
+          intradayCache.set(cacheKey, { candles, ts: Date.now() });
+          return candles;
+        }
+      }
+    } catch {
+      // Fall through to historical endpoint
+    }
+  }
+
+  try {
+    const url = `https://api.upstox.com/v2/historical-candle/${encodeURIComponent(instrumentKey)}/1minute/${dateIst}/${dateIst}`;
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+    if (res.ok) {
+      const json: any = await res.json();
+      const candles = parseUpstoxCandleRows(Array.isArray(json?.data?.candles) ? json.data.candles : []);
+      intradayCache.set(cacheKey, { candles, ts: Date.now() });
+      return candles;
+    }
+  } catch {
+    // Ignore transient Upstox history failure
+  }
+  return [];
+}
+
+async function fetchSymbolIntradayCandles(sym: string, targetDates: Set<string>): Promise<Candle[]> {
+  const cacheKey = `sym:${sym}`;
+  const cached = intradayCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < INTRADAY_CACHE_TTL_MS) {
+    return cached.candles;
+  }
+
+  let candles: Candle[] = [];
+  try {
+    const res1m = await fetchCandles(sym, '1m');
+    candles = res1m.candles;
+    const covered = new Set(candles.map((c) => candleIstDate(c.time)));
+    const needs5m = candles.length === 0 || [...targetDates].some((d) => !covered.has(d));
+    if (needs5m) {
+      const res5m = await fetchCandles(sym, '5m');
+      if (res5m.candles.length > candles.length || candles.length === 0) {
+        const map = new Map<number, Candle>();
+        for (const c of res5m.candles) map.set(c.time, c);
+        for (const c of candles) map.set(c.time, c);
+        candles = [...map.values()].sort((a, b) => a.time - b.time);
+      }
+    }
+  } catch {
+    // Fallback gracefully
+  }
+
+  intradayCache.set(cacheKey, { candles, ts: Date.now() });
+  return candles;
+}
+
+interface LegResult {
+  legNumber: number;
+  isReentry: boolean;
+  entryIso: string;
+  recommendedAtIst: string;
+  slHitTime: string | null;
+  slIdx: number;
+  t1HitTime: string | null;
+  t2HitTime: string | null;
+  postHigh: number | null;
+  postLow: number | null;
+  candleLatestPrice: number | null;
+  outcome: PostMarketOutcome;
+  outcomeLabel: string;
+  exitPrice: number;
+}
+
+function evaluateSingleLeg(params: {
+  candles: Candle[];
+  side: 'BUY' | 'SELL';
+  entryPrice: number;
+  stopLoss: number;
+  target1: number;
+  target2: number;
+  currentPrice: number;
+  entryIso: string;
+  recommendedAtIst: string;
+  legNumber: number;
+  isReentry: boolean;
+}): LegResult {
+  const {
+    candles,
+    side,
+    entryPrice,
+    stopLoss,
+    target1,
+    target2,
+    currentPrice,
+    entryIso,
+    recommendedAtIst,
+    legNumber,
+    isReentry,
+  } = params;
+
+  let slHitTime: string | null = null;
+  let slIdx = -1;
+  let t1HitTime: string | null = null;
+  let t2HitTime: string | null = null;
+  let stoppedOut = false;
+
+  let postHigh: number | null = null;
+  let postLow: number | null = null;
+  let candleLatestPrice: number | null = null;
+
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i];
+    postHigh = postHigh == null ? c.high : Math.max(postHigh, c.high);
+    postLow = postLow == null ? c.low : Math.min(postLow, c.low);
+    candleLatestPrice = c.close;
+
+    const barTime = `${fmtIstHHMM(c.time)} IST`;
+
+    if (side === 'BUY') {
+      const hitSl = c.low <= stopLoss;
+      const hitT1 = c.high >= target1;
+      const hitT2 = c.high >= target2;
+
+      // Same-bar ambiguity check: if neither SL nor T1 hit yet and both touch inside this candle
+      if (!t1HitTime && hitSl && hitT1) {
+        const slFirst = Math.abs(c.open - stopLoss) <= Math.abs(target1 - c.open) || c.close < c.open;
+        if (slFirst) {
+          slHitTime = barTime;
+          slIdx = i;
+          stoppedOut = true;
+          t1HitTime = null;
+          t2HitTime = null;
+          break;
+        }
+      }
+
+      // If SL hits BEFORE T1 -> strict loss, NO T1/T2
+      if (!t1HitTime && hitSl) {
+        slHitTime = barTime;
+        slIdx = i;
+        stoppedOut = true;
+        t1HitTime = null;
+        t2HitTime = null;
+        break;
+      }
+
+      // If T1 hits -> mark time and continue scanning for T2
+      if (!t1HitTime && hitT1) {
+        t1HitTime = barTime;
+      }
+      if (t1HitTime && !t2HitTime && hitT2) {
+        t2HitTime = barTime;
+      }
+    } else {
+      // SELL side: SL above entry, targets below entry
+      const hitSl = c.high >= stopLoss;
+      const hitT1 = c.low <= target1;
+      const hitT2 = c.low <= target2;
+
+      if (!t1HitTime && hitSl && hitT1) {
+        const slFirst = Math.abs(stopLoss - c.open) <= Math.abs(c.open - target1) || c.close > c.open;
+        if (slFirst) {
+          slHitTime = barTime;
+          slIdx = i;
+          stoppedOut = true;
+          t1HitTime = null;
+          t2HitTime = null;
+          break;
+        }
+      }
+
+      if (!t1HitTime && hitSl) {
+        slHitTime = barTime;
+        slIdx = i;
+        stoppedOut = true;
+        t1HitTime = null;
+        t2HitTime = null;
+        break;
+      }
+
+      if (!t1HitTime && hitT1) {
+        t1HitTime = barTime;
+      }
+      if (t1HitTime && !t2HitTime && hitT2) {
+        t2HitTime = barTime;
+      }
+    }
+  }
+
+  const refLatest = candleLatestPrice ?? currentPrice;
+
+  if (stoppedOut) {
+    return {
+      legNumber,
+      isReentry,
+      entryIso,
+      recommendedAtIst,
+      slHitTime,
+      slIdx,
+      t1HitTime: null,
+      t2HitTime: null,
+      postHigh: postHigh != null ? round2(postHigh) : null,
+      postLow: postLow != null ? round2(postLow) : null,
+      candleLatestPrice: candleLatestPrice != null ? round2(candleLatestPrice) : null,
+      outcome: 'SL_HIT',
+      outcomeLabel: 'SL Hit',
+      exitPrice: stopLoss,
+    };
+  }
+
+  if (t2HitTime) {
+    return {
+      legNumber,
+      isReentry,
+      entryIso,
+      recommendedAtIst,
+      slHitTime: null,
+      slIdx: -1,
+      t1HitTime,
+      t2HitTime,
+      postHigh: postHigh != null ? round2(postHigh) : null,
+      postLow: postLow != null ? round2(postLow) : null,
+      candleLatestPrice: candleLatestPrice != null ? round2(candleLatestPrice) : null,
+      outcome: 'TARGET_2',
+      outcomeLabel: 'Target 2 Hit',
+      exitPrice: target2,
+    };
+  }
+
+  if (t1HitTime) {
+    return {
+      legNumber,
+      isReentry,
+      entryIso,
+      recommendedAtIst,
+      slHitTime: null,
+      slIdx: -1,
+      t1HitTime,
+      t2HitTime: null,
+      postHigh: postHigh != null ? round2(postHigh) : null,
+      postLow: postLow != null ? round2(postLow) : null,
+      candleLatestPrice: candleLatestPrice != null ? round2(candleLatestPrice) : null,
+      outcome: 'TARGET_1',
+      outcomeLabel: 'Target 1 Hit',
+      exitPrice: target1,
+    };
+  }
+
+  // Fallback when neither SL nor T1 triggered on bars (e.g. open / subtle drift)
+  if (candles.length === 0) {
+    if (side === 'BUY') {
+      if (refLatest > entryPrice * 1.0005) {
+        return {
+          legNumber,
+          isReentry,
+          entryIso,
+          recommendedAtIst,
+          slHitTime: null,
+          slIdx: -1,
+          t1HitTime: null,
+          t2HitTime: null,
+          postHigh,
+          postLow,
+          candleLatestPrice,
+          outcome: 'PROFIT',
+          outcomeLabel: 'In Profit',
+          exitPrice: round2(refLatest),
+        };
+      }
+      if (refLatest < entryPrice * 0.9995) {
+        return {
+          legNumber,
+          isReentry,
+          entryIso,
+          recommendedAtIst,
+          slHitTime: null,
+          slIdx: -1,
+          t1HitTime: null,
+          t2HitTime: null,
+          postHigh,
+          postLow,
+          candleLatestPrice,
+          outcome: 'LOSS',
+          outcomeLabel: 'In Loss',
+          exitPrice: round2(refLatest),
+        };
+      }
+    } else {
+      if (refLatest < entryPrice * 0.9995) {
+        return {
+          legNumber,
+          isReentry,
+          entryIso,
+          recommendedAtIst,
+          slHitTime: null,
+          slIdx: -1,
+          t1HitTime: null,
+          t2HitTime: null,
+          postHigh,
+          postLow,
+          candleLatestPrice,
+          outcome: 'PROFIT',
+          outcomeLabel: 'In Profit',
+          exitPrice: round2(refLatest),
+        };
+      }
+      if (refLatest > entryPrice * 1.0005) {
+        return {
+          legNumber,
+          isReentry,
+          entryIso,
+          recommendedAtIst,
+          slHitTime: null,
+          slIdx: -1,
+          t1HitTime: null,
+          t2HitTime: null,
+          postHigh,
+          postLow,
+          candleLatestPrice,
+          outcome: 'LOSS',
+          outcomeLabel: 'In Loss',
+          exitPrice: round2(refLatest),
+        };
+      }
+    }
+  } else {
+    const closePx = round2(refLatest);
+    const inProfit = side === 'BUY' ? closePx > entryPrice * 1.0005 : closePx < entryPrice * 0.9995;
+    const inLoss = side === 'BUY' ? closePx < entryPrice * 0.9995 : closePx > entryPrice * 1.0005;
+    if (inProfit || inLoss) {
+      return {
+        legNumber,
+        isReentry,
+        entryIso,
+        recommendedAtIst,
+        slHitTime: null,
+        slIdx: -1,
+        t1HitTime: null,
+        t2HitTime: null,
+        postHigh: postHigh != null ? round2(postHigh) : null,
+        postLow: postLow != null ? round2(postLow) : null,
+        candleLatestPrice: closePx,
+        outcome: inProfit ? 'PROFIT' : 'LOSS',
+        outcomeLabel: inProfit ? 'In Profit' : 'In Loss',
+        exitPrice: closePx,
+      };
+    }
+  }
+
+  return {
+    legNumber,
+    isReentry,
+    entryIso,
+    recommendedAtIst,
+    slHitTime: null,
+    slIdx: -1,
+    t1HitTime: null,
+    t2HitTime: null,
+    postHigh: postHigh != null ? round2(postHigh) : null,
+    postLow: postLow != null ? round2(postLow) : null,
+    candleLatestPrice: candleLatestPrice != null ? round2(candleLatestPrice) : null,
+    outcome: 'FLAT',
+    outcomeLabel: 'Open / Flat',
+    exitPrice: round2(refLatest),
+  };
+}
+
+function evaluateWithSidewaysReentry(params: {
+  candles: Candle[];
+  side: 'BUY' | 'SELL';
+  entryPrice: number;
+  stopLoss: number;
+  target1: number;
+  target2: number;
+  currentPrice: number;
+  entryIso: string;
+}): LegResult[] {
+  const { candles, side, entryPrice, stopLoss, target1, target2, currentPrice, entryIso } = params;
+
+  const leg1 = evaluateSingleLeg({
+    candles,
+    side,
+    entryPrice,
+    stopLoss,
+    target1,
+    target2,
+    currentPrice,
+    entryIso,
+    recommendedAtIst: `${fmtIstHHMM(entryIso)} IST`,
+    legNumber: 1,
+    isReentry: false,
+  });
+
+  const legs: LegResult[] = [leg1];
+
+  // Sideways Re-Entry Rule:
+  // If Leg 1 hit SL first, keep watching remaining candles after SL hit.
+  // If price returns back to the initial Open/Entry price X, generate Leg 2 (Re-Entry) at that time!
+  if (leg1.outcome === 'SL_HIT' && leg1.slIdx >= 0 && leg1.slIdx + 1 < candles.length) {
+    let reentryIdx = -1;
+    for (let k = leg1.slIdx + 1; k < candles.length; k++) {
+      const bar = candles[k];
+      const returnedToOpen = side === 'BUY' ? bar.high >= entryPrice : bar.low <= entryPrice;
+      if (returnedToOpen) {
+        reentryIdx = k;
+        break;
+      }
+    }
+
+    if (reentryIdx >= 0) {
+      const reentryBar = candles[reentryIdx];
+      const reentryIso = new Date(reentryBar.time * 1000).toISOString();
+      const reentryIst = `${fmtIstHHMM(reentryBar.time)} IST`;
+      const remainingCandles = candles.slice(reentryIdx + 1);
+
+      const leg2 = evaluateSingleLeg({
+        candles: remainingCandles,
+        side,
+        entryPrice,
+        stopLoss,
+        target1,
+        target2,
+        currentPrice: candles[candles.length - 1]?.close ?? currentPrice,
+        entryIso: reentryIso,
+        recommendedAtIst: reentryIst,
+        legNumber: 2,
+        isReentry: true,
+      });
+
+      legs.push(leg2);
+    }
+  }
+
+  return legs;
+}
+
 export async function runPostMarketAnalysis(
   alertsPool: TriggeredAlert[],
   scope: 'today' | 'all' = 'today'
 ): Promise<PostMarketAnalysisResponse> {
   loadJournalOnce();
 
-  // Merge active in-memory alerts with persisted journal (deduped by id)
   const mergedMap = new Map<string, TriggeredAlert>();
   for (const a of alertsPool) mergedMap.set(a.id, a);
   for (const a of journal) {
@@ -136,18 +642,22 @@ export async function runPostMarketAnalysis(
   }
 
   const todayIst = getIstParts().dateStr;
-  let allAlerts = [...mergedMap.values()].sort((a, b) => Date.parse(b.time) - Date.parse(a.time));
+  const allAlerts = [...mergedMap.values()].sort((a, b) => Date.parse(b.time) - Date.parse(a.time));
 
-  // If scope === 'today' and today has alerts, filter to today; otherwise fall back to most recent session alerts
   const todayAlerts = allAlerts.filter((a) => toIstDateStr(a.time) === todayIst);
-  const selectedAlerts = scope === 'today' && todayAlerts.length > 0 ? todayAlerts : allAlerts;
+  const latestSessionDate = allAlerts[0] ? toIstDateStr(allAlerts[0].time) : todayIst;
+  const selectedAlerts =
+    scope === 'today'
+      ? todayAlerts.length > 0
+        ? todayAlerts
+        : allAlerts.filter((a) => toIstDateStr(a.time) === latestSessionDate)
+      : allAlerts;
 
   const [sm, lotMap] = await Promise.all([
     getSmartMoneySnapshot(),
     getFnoLotSizeMap().catch(() => new Map<string, number>()),
   ]);
 
-  // Quote lookup map for latest / closing price + day high/low
   const quoteBySym = new Map<string, { ltp: number; high: number; low: number; pct: number }>();
   for (const ix of sm.indices) {
     quoteBySym.set(ix.symbol, { ltp: ix.ltp, high: ix.high, low: ix.low, pct: ix.pct });
@@ -156,29 +666,71 @@ export async function runPostMarketAnalysis(
     quoteBySym.set(st.sym, { ltp: st.ltp, high: st.high, low: st.low, pct: st.pct });
   }
 
-  // Pre-fetch live option chains for unique option underlyings if Upstox is active
   const optionUnderlyings = new Set<string>();
+  const uniqueSyms = new Set<string>();
+  const datesBySym = new Map<string, Set<string>>();
+  const optKeyDates = new Map<string, string>();
+
   for (const a of selectedAlerts) {
-    if (a.optionType && a.strike) optionUnderlyings.add(a.sym);
+    uniqueSyms.add(a.sym);
+    const dIst = toIstDateStr(a.time);
+    const set = datesBySym.get(a.sym) || new Set<string>();
+    set.add(dIst);
+    datesBySym.set(a.sym, set);
+    if (a.optionType && a.strike) {
+      optionUnderlyings.add(a.sym);
+      if (a.optionInstrumentKey) {
+        optKeyDates.set(`${a.optionInstrumentKey}|${dIst}`, a.optionInstrumentKey);
+      }
+    }
   }
 
-  const liveChains = new Map<string, Map<string, number>>(); // sym -> "strike:CE|PE" -> ltp
+  const liveChains = new Map<string, Map<string, number>>();
   if (isUpstoxConfigured() && optionUnderlyings.size > 0) {
-    await Promise.all(
-      [...optionUnderlyings].slice(0, 8).map(async (uSym) => {
-        try {
-          const chain = await getOptionChain(uSym);
-          const legMap = new Map<string, number>();
-          for (const r of chain.rows) {
-            if (r.call.ltp > 0) legMap.set(`${r.strike}:CE`, r.call.ltp);
-            if (r.put.ltp > 0) legMap.set(`${r.strike}:PE`, r.put.ltp);
+    const uList = [...optionUnderlyings];
+    for (let i = 0; i < uList.length; i += 6) {
+      await Promise.all(
+        uList.slice(i, i + 6).map(async (uSym) => {
+          try {
+            const chain = await getOptionChain(uSym);
+            const legMap = new Map<string, number>();
+            for (const r of chain.rows) {
+              if (r.call.ltp > 0) legMap.set(`${r.strike}:CE`, r.call.ltp);
+              if (r.put.ltp > 0) legMap.set(`${r.strike}:PE`, r.put.ltp);
+            }
+            liveChains.set(uSym, legMap);
+          } catch {
+            // Fallback to intraday candles / delta-estimated below
           }
-          liveChains.set(uSym, legMap);
-        } catch {
-          // Will use delta-adjusted spot move below
-        }
+        })
+      );
+    }
+  }
+
+  const symCandlesMap = new Map<string, Candle[]>();
+  const symsArr = [...uniqueSyms];
+  for (let i = 0; i < symsArr.length; i += 6) {
+    const batch = symsArr.slice(i, i + 6);
+    await Promise.all(
+      batch.map(async (sym) => {
+        const candles = await fetchSymbolIntradayCandles(sym, datesBySym.get(sym) || new Set([todayIst]));
+        symCandlesMap.set(sym, candles);
       })
     );
+  }
+
+  const optCandlesMap = new Map<string, Candle[]>();
+  if (isUpstoxConfigured() && optKeyDates.size > 0) {
+    const entries = [...optKeyDates.entries()];
+    for (let i = 0; i < entries.length; i += 6) {
+      await Promise.all(
+        entries.slice(i, i + 6).map(async ([compoundKey, instrKey]) => {
+          const dateIst = compoundKey.split('|')[1];
+          const candles = await fetchOptionKeyCandles(instrKey, dateIst);
+          optCandlesMap.set(compoundKey, candles);
+        })
+      );
+    }
   }
 
   const trades: PostMarketTradeAudit[] = [];
@@ -189,6 +741,9 @@ export async function runPostMarketAnalysis(
     const entryPrice = round2(alert.entryPrice && alert.entryPrice > 0 ? alert.entryPrice : alert.ltp);
     if (!entryPrice || entryPrice <= 0) continue;
 
+    const dateIst = toIstDateStr(alert.time);
+    const entryTsSec = Math.floor((Date.parse(alert.time) || Date.now()) / 1000);
+
     const lotSize =
       alert.lotSize && alert.lotSize > 0
         ? alert.lotSize
@@ -196,7 +751,6 @@ export async function runPostMarketAnalysis(
 
     const isOption = instType === 'INDEX_OPT' || instType === 'STOCK_OPT';
 
-    // Determine SL & Targets (use recorded levels or sensible standard risk levels)
     let stopLoss = alert.stopLoss ?? 0;
     let target1 = alert.target1 ?? 0;
     let target2 = alert.target2 ?? 0;
@@ -213,7 +767,6 @@ export async function runPostMarketAnalysis(
           target2 = round2(Math.max(0.5, entryPrice * 0.35));
         }
       } else {
-        // Equity / Futures 1-lot standard intraday risk parameters: 1.0% SL, 1.5% T1, 2.5% T2
         if (alert.side === 'BUY') {
           stopLoss = round2(entryPrice * 0.99);
           target1 = round2(entryPrice * 1.015);
@@ -229,144 +782,238 @@ export async function runPostMarketAnalysis(
       target2 = alert.side === 'BUY' ? round2(target1 * 1.01) : round2(target1 * 0.99);
     }
 
-    // Re-price the trade at current / closing market price
     let currentPrice = entryPrice;
     let dayHigh: number | null = q?.high ?? null;
     let dayLow: number | null = q?.low ?? null;
-    let priceMode: 'live_quote' | 'delta_estimated' = 'live_quote';
+    let priceMode: 'live_quote' | 'intraday_candle' | 'delta_estimated' = 'live_quote';
+    let postAlertCandles: Candle[] = [];
 
     if (isOption && alert.strike && alert.optionType) {
+      const realOptBars = alert.optionInstrumentKey
+        ? optCandlesMap.get(`${alert.optionInstrumentKey}|${dateIst}`) || []
+        : [];
+      const filteredOptBars = realOptBars.filter(
+        (c) => candleIstDate(c.time) === dateIst && c.time >= entryTsSec - 59
+      );
+
       const liveOptLtp = liveChains.get(alert.sym)?.get(`${alert.strike}:${alert.optionType}`);
-      if (liveOptLtp && liveOptLtp > 0) {
-        currentPrice = round2(liveOptLtp);
-        dayHigh = null;
-        dayLow = null;
-        priceMode = 'live_quote';
-      } else if (q && q.ltp > 0) {
-        // Estimate current option premium using delta * underlying change since alert entry
-        const baseSpot = alert.underlyingEntry && alert.underlyingEntry > 0 ? alert.underlyingEntry : q.ltp;
+
+      if (filteredOptBars.length > 0) {
+        postAlertCandles = filteredOptBars;
+        currentPrice = round2(liveOptLtp || filteredOptBars[filteredOptBars.length - 1].close);
+        priceMode = 'intraday_candle';
+      } else {
+        const spotBars = (symCandlesMap.get(alert.sym) || []).filter(
+          (c) => candleIstDate(c.time) === dateIst && c.time >= entryTsSec - 59
+        );
+        const baseSpot =
+          alert.underlyingEntry && alert.underlyingEntry > 0
+            ? alert.underlyingEntry
+            : q?.ltp || spotBars[0]?.open || 0;
         const delta = alert.delta && alert.delta > 0 ? Math.min(0.85, alert.delta) : 0.5;
-        const spotDiff = q.ltp - baseSpot;
-        const optChg = alert.optionType === 'CE' ? spotDiff * delta : -spotDiff * delta;
-        currentPrice = round2(Math.max(0.5, entryPrice + optChg));
+
+        if (spotBars.length > 0 && baseSpot > 0) {
+          postAlertCandles = spotBars.map((sb) => {
+            const mult = alert.optionType === 'CE' ? delta : -delta;
+            const dO = (sb.open - baseSpot) * mult;
+            const dH = (sb.high - baseSpot) * mult;
+            const dL = (sb.low - baseSpot) * mult;
+            const dC = (sb.close - baseSpot) * mult;
+            const pO = round2(Math.max(0.5, entryPrice + dO));
+            const pH = round2(Math.max(0.5, entryPrice + Math.max(dH, dL)));
+            const pL = round2(Math.max(0.5, entryPrice + Math.min(dH, dL)));
+            const pC = round2(Math.max(0.5, entryPrice + dC));
+            return { time: sb.time, open: pO, high: pH, low: pL, close: pC, volume: sb.volume };
+          });
+        }
+
+        if (liveOptLtp && liveOptLtp > 0) {
+          currentPrice = round2(liveOptLtp);
+          priceMode = 'live_quote';
+        } else if (postAlertCandles.length > 0) {
+          currentPrice = postAlertCandles[postAlertCandles.length - 1].close;
+          priceMode = 'delta_estimated';
+        } else if (q && q.ltp > 0 && baseSpot > 0) {
+          const spotDiff = q.ltp - baseSpot;
+          const optChg = alert.optionType === 'CE' ? spotDiff * delta : -spotDiff * delta;
+          currentPrice = round2(Math.max(0.5, entryPrice + optChg));
+          priceMode = 'delta_estimated';
+        }
         dayHigh = null;
         dayLow = null;
-        priceMode = 'delta_estimated';
-      }
-    } else if (q && q.ltp > 0) {
-      currentPrice = round2(q.ltp);
-      priceMode = 'live_quote';
-    }
-
-    // Evaluate outcome at close/latest (checking if current/close reached T2, T1, or SL)
-    let outcome: PostMarketOutcome = 'FLAT';
-    let outcomeLabel = 'Flat';
-    let exitPrice = currentPrice;
-
-    if (alert.side === 'BUY') {
-      if (currentPrice >= target2) {
-        outcome = 'TARGET_2';
-        outcomeLabel = 'Target 2 Hit';
-        exitPrice = currentPrice;
-      } else if (currentPrice >= target1) {
-        outcome = 'TARGET_1';
-        outcomeLabel = 'Target 1 Hit';
-        exitPrice = currentPrice;
-      } else if (currentPrice <= stopLoss) {
-        outcome = 'SL_HIT';
-        outcomeLabel = 'SL Hit';
-        exitPrice = stopLoss; // assumes protective SL triggered
-      } else if (currentPrice > entryPrice * 1.0005) {
-        outcome = 'PROFIT';
-        outcomeLabel = 'In Profit';
-      } else if (currentPrice < entryPrice * 0.9995) {
-        outcome = 'LOSS';
-        outcomeLabel = 'In Loss';
       }
     } else {
-      // SELL trade profits when price falls below entry
-      if (currentPrice <= target2) {
-        outcome = 'TARGET_2';
-        outcomeLabel = 'Target 2 Hit';
-        exitPrice = currentPrice;
-      } else if (currentPrice <= target1) {
-        outcome = 'TARGET_1';
-        outcomeLabel = 'Target 1 Hit';
-        exitPrice = currentPrice;
-      } else if (currentPrice >= stopLoss) {
-        outcome = 'SL_HIT';
-        outcomeLabel = 'SL Hit';
-        exitPrice = stopLoss;
-      } else if (currentPrice < entryPrice * 0.9995) {
-        outcome = 'PROFIT';
-        outcomeLabel = 'In Profit';
-      } else if (currentPrice > entryPrice * 1.0005) {
-        outcome = 'LOSS';
-        outcomeLabel = 'In Loss';
+      const symBars = symCandlesMap.get(alert.sym) || [];
+      postAlertCandles = symBars.filter(
+        (c) => candleIstDate(c.time) === dateIst && c.time >= entryTsSec - 59
+      );
+      if (q && q.ltp > 0 && dateIst === todayIst) {
+        currentPrice = round2(q.ltp);
+        priceMode = postAlertCandles.length > 0 ? 'intraday_candle' : 'live_quote';
+      } else if (postAlertCandles.length > 0) {
+        currentPrice = round2(postAlertCandles[postAlertCandles.length - 1].close);
+        priceMode = 'intraday_candle';
+      } else if (symBars.length > 0) {
+        const sameDayBars = symBars.filter((c) => candleIstDate(c.time) === dateIst);
+        if (sameDayBars.length > 0) {
+          currentPrice = round2(sameDayBars[sameDayBars.length - 1].close);
+          priceMode = 'intraday_candle';
+        } else if (q && q.ltp > 0) {
+          currentPrice = round2(q.ltp);
+          priceMode = 'live_quote';
+        }
+      } else if (q && q.ltp > 0) {
+        currentPrice = round2(q.ltp);
+        priceMode = 'live_quote';
       }
     }
 
-    const signedPoints =
-      alert.side === 'BUY' ? round2(exitPrice - entryPrice) : round2(entryPrice - exitPrice);
-    const pctMove = entryPrice > 0 ? round2((signedPoints / entryPrice) * 100) : 0;
-    const oneLotPnl = Math.round(signedPoints * lotSize);
-
-    // Capital required for 1 lot (Option Buy = premium * lot; Futures/Option Sell = ~20% margin)
-    const oneLotCapital =
-      isOption && alert.side === 'BUY'
-        ? Math.max(1, Math.round(entryPrice * lotSize))
-        : Math.max(1, Math.round((alert.underlyingEntry || entryPrice) * lotSize * 0.2));
-    const oneLotRoiPct = round2((oneLotPnl / oneLotCapital) * 100);
-
-    const contractLabel =
-      alert.contractLabel ||
-      (alert.optionType && alert.strike ? `${alert.sym} ${alert.strike} ${alert.optionType}` : alert.sym);
-
-    let verdictNote = '';
-    if (outcome === 'TARGET_2' || outcome === 'TARGET_1') {
-      verdictNote = `Follow-through worked: 1 lot (${lotSize} qty) gained ₹${Math.abs(oneLotPnl).toLocaleString('en-IN')} (${pctMove >= 0 ? '+' : ''}${pctMove.toFixed(1)}%).`;
-    } else if (outcome === 'SL_HIT') {
-      verdictNote = `Reversed after alert — stop loss capped 1-lot risk at -₹${Math.abs(oneLotPnl).toLocaleString('en-IN')}.`;
-    } else if (outcome === 'PROFIT') {
-      verdictNote = `Moved in alert direction (+₹${Math.abs(oneLotPnl).toLocaleString('en-IN')} on 1 lot), shy of T1 (₹${target1.toLocaleString('en-IN')}).`;
-    } else if (outcome === 'LOSS') {
-      verdictNote = `Drifted against entry (-₹${Math.abs(oneLotPnl).toLocaleString('en-IN')} on 1 lot), still inside SL (₹${stopLoss.toLocaleString('en-IN')}).`;
-    } else {
-      verdictNote = `Closed near alert entry price (₹${entryPrice.toLocaleString('en-IN')}) — minimal follow-through.`;
-    }
-
-    trades.push({
-      alertId: alert.id,
-      time: alert.time,
-      dateIst: toIstDateStr(alert.time),
-      sym: alert.sym,
-      name: alert.name,
-      sector: alert.sector,
-      category: alert.category,
-      instrumentType: instType,
-      contractLabel,
+    const legs = evaluateWithSidewaysReentry({
+      candles: postAlertCandles,
       side: alert.side,
-      optionType: alert.optionType,
-      strike: alert.strike,
-      lotSize,
       entryPrice,
       stopLoss,
       target1,
       target2,
       currentPrice,
-      dayHigh,
-      dayLow,
-      exitPrice,
-      pointsMove: signedPoints,
-      pctMove,
-      oneLotCapital,
-      oneLotPnl,
-      oneLotRoiPct,
-      outcome,
-      outcomeLabel,
-      verdictNote,
-      priceMode,
-      title: alert.title,
+      entryIso: alert.time,
+    });
+
+    const contractLabel =
+      alert.contractLabel ||
+      (alert.optionType && alert.strike ? `${alert.sym} ${alert.strike} ${alert.optionType}` : alert.sym);
+
+    const oneLotCapital =
+      isOption && alert.side === 'BUY'
+        ? Math.max(1, Math.round(entryPrice * lotSize))
+        : Math.max(1, Math.round((alert.underlyingEntry || entryPrice) * lotSize * 0.2));
+
+    for (const leg of legs) {
+      const signedPoints =
+        alert.side === 'BUY'
+          ? round2(leg.exitPrice - entryPrice)
+          : round2(entryPrice - leg.exitPrice);
+      const pctMove = entryPrice > 0 ? round2((signedPoints / entryPrice) * 100) : 0;
+      const oneLotPnl = Math.round(signedPoints * lotSize);
+      const oneLotRoiPct = round2((oneLotPnl / oneLotCapital) * 100);
+
+      const closePriceDisplay = round2(
+        leg.candleLatestPrice != null ? leg.candleLatestPrice : currentPrice
+      );
+
+      let verdictNote = '';
+      const prefix = leg.isReentry ? 'Re-Entry after price returned to Open: ' : '';
+      if (leg.outcome === 'TARGET_2') {
+        verdictNote = `${prefix}Target 2 hit at ${leg.t2HitTime} (${leg.t1HitTime ? `T1 @ ${leg.t1HitTime} · ` : ''}+₹${Math.abs(oneLotPnl).toLocaleString('en-IN')} on 1 lot).`;
+      } else if (leg.outcome === 'TARGET_1') {
+        verdictNote = `${prefix}Target 1 achieved at ${leg.t1HitTime} (+₹${Math.abs(oneLotPnl).toLocaleString('en-IN')} on 1 lot).`;
+      } else if (leg.outcome === 'SL_HIT') {
+        verdictNote = `${prefix}Stop Loss hit at ${leg.slHitTime} — 1-lot risk capped at -₹${Math.abs(oneLotPnl).toLocaleString('en-IN')}.`;
+      } else if (leg.outcome === 'PROFIT') {
+        verdictNote = `${prefix}In profit (+₹${Math.abs(oneLotPnl).toLocaleString('en-IN')} on 1 lot), open shy of T1 (₹${target1.toLocaleString('en-IN')}).`;
+      } else if (leg.outcome === 'LOSS') {
+        verdictNote = `${prefix}Pullback (-₹${Math.abs(oneLotPnl).toLocaleString('en-IN')} on 1 lot), SL ₹${stopLoss.toLocaleString('en-IN')} intact.`;
+      } else {
+        verdictNote = `${prefix}Trading near entry ₹${entryPrice.toLocaleString('en-IN')} — awaiting SL or T1 trigger.`;
+      }
+
+      trades.push({
+        alertId: leg.isReentry ? `${alert.id}::reentry` : alert.id,
+        parentAlertId: leg.isReentry ? alert.id : undefined,
+        legNumber: leg.legNumber,
+        isReentry: leg.isReentry,
+        time: leg.entryIso,
+        recommendedAtIst: leg.recommendedAtIst,
+        dateIst,
+        sym: alert.sym,
+        name: alert.name,
+        sector: alert.sector,
+        category: alert.category,
+        instrumentType: instType,
+        contractLabel,
+        side: alert.side,
+        optionType: alert.optionType,
+        strike: alert.strike,
+        lotSize,
+        entryPrice,
+        stopLoss,
+        target1,
+        target2,
+        slHitTime: leg.slHitTime,
+        t1HitTime: leg.t1HitTime,
+        t2HitTime: leg.t2HitTime,
+        currentPrice: closePriceDisplay,
+        dayHigh: leg.postHigh ?? dayHigh,
+        dayLow: leg.postLow ?? dayLow,
+        exitPrice: leg.exitPrice,
+        pointsMove: signedPoints,
+        pctMove,
+        oneLotCapital,
+        oneLotPnl,
+        oneLotRoiPct,
+        outcome: leg.outcome,
+        outcomeLabel: leg.outcomeLabel,
+        verdictNote,
+        priceMode,
+        title: alert.title,
+      });
+    }
+  }
+
+  // Order strictly by stock/contract so same stock's rows appear one below the other, chronologically
+  trades.sort((a, b) => {
+    const cmpLabel = a.contractLabel.localeCompare(b.contractLabel);
+    if (cmpLabel !== 0) return cmpLabel;
+    const tA = Date.parse(a.time) || 0;
+    const tB = Date.parse(b.time) || 0;
+    if (tA !== tB) return tA - tB;
+    return a.legNumber - b.legNumber;
+  });
+
+  // Compute per-stock average summary rows for multi-row stocks (and store by contractLabel)
+  const stockGroupMap = new Map<string, PostMarketTradeAudit[]>();
+  for (const t of trades) {
+    const list = stockGroupMap.get(t.contractLabel) || [];
+    list.push(t);
+    stockGroupMap.set(t.contractLabel, list);
+  }
+
+  const stockAverages: PostMarketStockAverage[] = [];
+  for (const [contractLabel, rows] of stockGroupMap.entries()) {
+    if (rows.length < 2) continue;
+    let w = 0;
+    let l = 0;
+    let f = 0;
+    let sumEntry = 0;
+    let sumExit = 0;
+    let sumPct = 0;
+    let sumPnl = 0;
+    for (const r of rows) {
+      sumEntry += r.entryPrice;
+      sumExit += r.exitPrice;
+      sumPct += r.pctMove;
+      sumPnl += r.oneLotPnl;
+      const isWin = r.outcome === 'TARGET_2' || r.outcome === 'TARGET_1' || r.outcome === 'PROFIT' || r.oneLotPnl > 0;
+      const isLoss = r.outcome === 'SL_HIT' || r.outcome === 'LOSS' || r.oneLotPnl < 0;
+      if (isWin) w++;
+      else if (isLoss) l++;
+      else f++;
+    }
+    const n = rows.length;
+    stockAverages.push({
+      contractLabel,
+      sym: rows[0].sym,
+      side: rows[0].side,
+      rowCount: n,
+      wins: w,
+      losses: l,
+      flat: f,
+      lotSize: rows[0].lotSize,
+      avgEntryPrice: round2(sumEntry / n),
+      avgExitPrice: round2(sumExit / n),
+      avgPctMove: round2(sumPct / n),
+      avgOneLotPnl: Math.round(sumPnl / n),
+      totalOneLotPnl: sumPnl,
     });
   }
 
@@ -376,6 +1023,16 @@ export async function runPostMarketAnalysis(
   let flat = 0;
   let targetsHit = 0;
   let slHit = 0;
+  let stocksCount = 0;
+  let optionsCount = 0;
+  let succeededCount = 0;
+  let failedCount = 0;
+  let openFlatCount = 0;
+  let succeededStocks = 0;
+  let failedStocks = 0;
+  let succeededOptions = 0;
+  let failedOptions = 0;
+  let reentryCount = 0;
   let totalOneLotPnl = 0;
   let grossProfit = 0;
   let grossLoss = 0;
@@ -385,16 +1042,33 @@ export async function runPostMarketAnalysis(
   const catAcc = new Map<string, PostMarketCategorySummary>();
 
   for (const t of trades) {
+    if (t.isReentry) reentryCount++;
+    const isOpt = t.instrumentType === 'INDEX_OPT' || t.instrumentType === 'STOCK_OPT';
+    if (isOpt) optionsCount++;
+    else stocksCount++;
+
     totalOneLotPnl += t.oneLotPnl;
-    if (t.oneLotPnl > 0) {
+    const isSuccess =
+      t.outcome === 'TARGET_2' || t.outcome === 'TARGET_1' || t.outcome === 'PROFIT' || t.oneLotPnl > 0;
+    const isFailure = t.outcome === 'SL_HIT' || t.outcome === 'LOSS' || t.oneLotPnl < 0;
+
+    if (isSuccess) {
       winners++;
-      grossProfit += t.oneLotPnl;
-    } else if (t.oneLotPnl < 0) {
+      succeededCount++;
+      if (isOpt) succeededOptions++;
+      else succeededStocks++;
+      if (t.oneLotPnl > 0) grossProfit += t.oneLotPnl;
+    } else if (isFailure) {
       losers++;
-      grossLoss += Math.abs(t.oneLotPnl);
+      failedCount++;
+      if (isOpt) failedOptions++;
+      else failedStocks++;
+      if (t.oneLotPnl < 0) grossLoss += Math.abs(t.oneLotPnl);
     } else {
       flat++;
+      openFlatCount++;
     }
+
     if (t.outcome === 'TARGET_1' || t.outcome === 'TARGET_2') targetsHit++;
     if (t.outcome === 'SL_HIT') slHit++;
 
@@ -416,8 +1090,8 @@ export async function runPostMarketAnalysis(
       netPnl: 0,
     };
     existing.trades++;
-    if (t.oneLotPnl > 0) existing.wins++;
-    else if (t.oneLotPnl < 0) existing.losses++;
+    if (isSuccess) existing.wins++;
+    else if (isFailure) existing.losses++;
     existing.netPnl += t.oneLotPnl;
     catAcc.set(bucket.key, existing);
   }
@@ -441,6 +1115,17 @@ export async function runPostMarketAnalysis(
     source: sm.source,
     summary: {
       totalAlerts: trades.length,
+      uniqueInstruments: stockGroupMap.size,
+      reentryCount,
+      stocksCount,
+      optionsCount,
+      succeededCount,
+      failedCount,
+      openFlatCount,
+      succeededStocks,
+      failedStocks,
+      succeededOptions,
+      failedOptions,
       winners,
       losers,
       flat,
@@ -456,6 +1141,7 @@ export async function runPostMarketAnalysis(
       worstTrade,
     },
     byCategory,
+    stockAverages,
     trades,
     lastReportSentAt,
   };
@@ -470,6 +1156,23 @@ function fmtSignedInr(n: number): string {
   return n >= 0 ? `+₹${abs}` : `-₹${abs}`;
 }
 
+function padRight(str: string, len: number): string {
+  return str.length >= len ? str.slice(0, len) : str + ' '.repeat(len - str.length);
+}
+
+function padLeft(str: string, len: number): string {
+  return str.length >= len ? str.slice(0, len) : ' '.repeat(len - str.length) + str;
+}
+
+function fmtPriceCompact(n: number): string {
+  return n >= 1000 ? n.toFixed(1) : n.toFixed(2);
+}
+
+function fmtLevelWithTime(price: number, hitTime: string | null): string {
+  const t = hitTime ? hitTime.replace(' IST', '') : '—';
+  return `${fmtPriceCompact(price)}(${t})`;
+}
+
 export async function sendPostMarketTelegramReport(
   alertsPool: TriggeredAlert[],
   sendTelegramText: (html: string) => Promise<{ ok: boolean; error?: string }>
@@ -480,33 +1183,98 @@ export async function sendPostMarketTelegramReport(
   if (s.totalAlerts === 0) {
     return {
       ok: false,
-      error: 'No alerts have been logged yet today to audit. Run "Scan Market Now" first.',
+      error: 'No alerts have been logged yet today to audit. Run "Scan & Log Now" first.',
       analysis,
     };
   }
 
-  const topLines = analysis.trades.slice(0, 8).map((t) => {
-    const icon = t.oneLotPnl > 0 ? '🟢' : t.oneLotPnl < 0 ? '🔴' : '⚪';
-    return `${icon} <b>${t.side} ${escapeHtml(t.contractLabel)}</b> (1 Lot=${t.lotSize}) · ₹${t.entryPrice} → ₹${t.exitPrice} · <b>${fmtSignedInr(t.oneLotPnl)}</b> (${escapeHtml(t.outcomeLabel)})`;
-  });
+  // Already ordered by contractLabel (grouped per stock), with chronological legs
+  const orderedTrades = analysis.trades;
+  const avgByContract = new Map<string, PostMarketStockAverage>();
+  for (const avg of analysis.stockAverages) {
+    avgByContract.set(avg.contractLabel, avg);
+  }
 
-  const msg = [
-    `<b>📊 POST-MARKET 1-LOT AUDIT · ${escapeHtml(analysis.sessionDate)}</b>`,
-    `Net 1-Lot P&amp;L: <b>${fmtSignedInr(s.totalOneLotPnl)}</b> · Win Rate: <b>${s.winRate.toFixed(0)}%</b> (${s.winners}W / ${s.losers}L / ${s.flat}F)`,
-    `Targets Hit: ${s.targetsHit} · SL Hit: ${s.slHit} · Alerts Audited: ${s.totalAlerts}`,
-    '',
-    ...topLines,
-    analysis.trades.length > 8 ? `…and ${analysis.trades.length - 8} more trades in Vin's Market → Alerts → Post-Market.` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const headerLines = [
+    `<b>📊 POST-MARKET 1-LOT REPORT · ${escapeHtml(analysis.sessionDate)} (4:00 PM IST)</b>`,
+    `Recommended: <b>${s.uniqueInstruments}</b> instruments (${s.totalAlerts} entries${s.reentryCount > 0 ? `, incl. ${s.reentryCount} Re-Entries` : ''}) · Stocks: <b>${s.stocksCount}</b> · Options: <b>${s.optionsCount}</b>`,
+    `Succeeded: <b>${s.succeededCount}</b> (Targets: ${s.targetsHit}) · Failed: <b>${s.failedCount}</b> (SL Hit: ${s.slHit}) · Flat: ${s.openFlatCount}`,
+    `Win Rate: <b>${s.winRate.toFixed(0)}%</b> · Net 1-Lot P&amp;L: <b>${fmtSignedInr(s.totalOneLotPnl)}</b>`,
+  ];
 
-  const sent = await sendTelegramText(msg);
-  if (sent.ok) {
+  const colHeader = `${padRight('#', 3)} ${padRight('TIME', 5)} ${padRight('INSTRUMENT', 19)} ${padLeft('OPEN', 8)} ${padLeft('SL(TIME)', 14)} ${padLeft('T1(TIME)', 14)} ${padLeft('T2(TIME)', 14)} ${padLeft('EXIT', 8)} ${padLeft('1LOT P&L', 10)} ${padRight('STATUS', 8)}`;
+  const divider = '-'.repeat(colHeader.length);
+
+  const tableLines: string[] = [];
+  for (let i = 0; i < orderedTrades.length; i++) {
+    const t = orderedTrades[i];
+    const recTime = fmtIstHHMM(t.time);
+    const legTag = t.isReentry ? ' (RE)' : '';
+    const label = `${t.side === 'BUY' ? 'B' : 'S'} ${t.contractLabel}${legTag}`;
+    const slCell = fmtLevelWithTime(t.stopLoss, t.slHitTime);
+    const t1Cell = t.slHitTime ? '—' : fmtLevelWithTime(t.target1, t.t1HitTime);
+    const t2Cell = t.slHitTime ? '—' : fmtLevelWithTime(t.target2, t.t2HitTime);
+    const shortStatus =
+      t.outcome === 'TARGET_2'
+        ? 'T2 HIT'
+        : t.outcome === 'TARGET_1'
+          ? 'T1 HIT'
+          : t.outcome === 'SL_HIT'
+            ? 'SL HIT'
+            : t.outcome === 'PROFIT'
+              ? 'PROFIT'
+              : t.outcome === 'LOSS'
+                ? 'LOSS'
+                : 'FLAT';
+    tableLines.push(
+      `${padRight(String(i + 1), 3)} ${padRight(recTime, 5)} ${padRight(label, 19)} ${padLeft(fmtPriceCompact(t.entryPrice), 8)} ${padLeft(slCell, 14)} ${padLeft(t1Cell, 14)} ${padLeft(t2Cell, 14)} ${padLeft(fmtPriceCompact(t.exitPrice), 8)} ${padLeft(fmtSignedInr(t.oneLotPnl), 10)} ${padRight(shortStatus, 8)}`
+    );
+
+    // If this is the last row for a multi-row stock, append its AVG row right underneath
+    const next = orderedTrades[i + 1];
+    if (!next || next.contractLabel !== t.contractLabel) {
+      const avg = avgByContract.get(t.contractLabel);
+      if (avg) {
+        tableLines.push(
+          `    ↳ AVG(${avg.rowCount} rows: ${avg.wins}W/${avg.losses}L) | AvgOpen ${fmtPriceCompact(avg.avgEntryPrice)} | AvgExit ${fmtPriceCompact(avg.avgExitPrice)} | AvgP&L ${fmtSignedInr(avg.avgOneLotPnl)} (${avg.avgPctMove >= 0 ? '+' : ''}${avg.avgPctMove.toFixed(1)}%) | Net ${fmtSignedInr(avg.totalOneLotPnl)}`
+        );
+      }
+    }
+  }
+
+  const MAX_LINES_PER_MSG = 24;
+  const chunks: string[][] = [];
+  for (let i = 0; i < tableLines.length; i += MAX_LINES_PER_MSG) {
+    chunks.push(tableLines.slice(i, i + MAX_LINES_PER_MSG));
+  }
+
+  let allOk = true;
+  let lastError: string | undefined;
+
+  for (let partIdx = 0; partIdx < chunks.length; partIdx++) {
+    const partHeader =
+      partIdx === 0
+        ? headerLines.join('\n')
+        : `<b>📊 POST-MARKET 1-LOT TABLE · Part ${partIdx + 1}/${chunks.length}</b>`;
+    const partBadge =
+      chunks.length > 1 && partIdx === 0
+        ? `\n<i>Part 1/${chunks.length} (${orderedTrades.length} rows grouped by stock)</i>`
+        : '';
+    const tableBlock = `<pre>${escapeHtml([colHeader, divider, ...chunks[partIdx]].join('\n'))}</pre>`;
+    const msg = `${partHeader}${partBadge}\n${tableBlock}`;
+    const sent = await sendTelegramText(msg);
+    if (!sent.ok) {
+      allOk = false;
+      lastError = sent.error;
+      break;
+    }
+  }
+
+  if (allOk) {
     lastReportSentAt = new Date().toISOString();
     lastReportDateIst = getIstParts().dateStr;
   }
-  return { ok: sent.ok, error: sent.error, analysis };
+  return { ok: allOk, error: lastError, analysis };
 }
 
 export function startPostMarketScheduler(
@@ -521,8 +1289,8 @@ export function startPostMarketScheduler(
     const ist = getIstParts();
     if (ist.dayOfWeek === 0 || ist.dayOfWeek === 6) return;
     const mins = ist.hour * 60 + ist.minute;
-    // Automatically run & send Post-Market 1-Lot Audit at 3:35 PM – 3:45 PM IST
-    if (mins >= 15 * 60 + 35 && mins <= 15 * 60 + 45 && lastReportDateIst !== ist.dateStr) {
+    // Automatically run & send full Post-Market 1-Lot Audit at 4:00 PM – 4:15 PM IST
+    if (mins >= 16 * 60 && mins <= 16 * 60 + 15 && lastReportDateIst !== ist.dateStr) {
       const cfg = getConfig();
       if (cfg.postMarketReport && cfg.telegramEnabled) {
         lastReportDateIst = ist.dateStr;

@@ -91,12 +91,12 @@ export function SectorMapView({ onSelectSymbol }: SectorMapViewProps) {
           </p>
         </div>
 
-        <div className="flex items-center rounded-md border border-[#d9dee6] bg-white p-1">
+        <div className="flex max-w-full items-center overflow-x-auto no-scrollbar rounded-md border border-[#d9dee6] bg-white p-1">
           {RANGES.map((r) => (
             <button
               key={r.id}
               onClick={() => setRange(r.id)}
-              className={`min-h-[36px] rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap ${
+              className={`min-h-[36px] rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                 range === r.id ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
               }`}
             >
@@ -136,7 +136,7 @@ export function SectorMapView({ onSelectSymbol }: SectorMapViewProps) {
                   <button
                     key={sec.name}
                     onClick={() => setSelectedSector(sec.name)}
-                    className={`grid w-full min-h-[44px] grid-cols-[24px_112px_1fr_64px_18px] items-center gap-2 px-1.5 py-2 text-left transition-colors ${
+                    className={`grid w-full min-h-[44px] grid-cols-[20px_minmax(86px,1fr)_minmax(44px,0.9fr)_58px_16px] items-center gap-2 px-1.5 py-2 text-left transition-colors sm:grid-cols-[24px_112px_1fr_64px_18px] ${
                       isSelected ? 'bg-[#eff5ff]' : 'hover:bg-[#f7f9fc]'
                     }`}
                   >

@@ -8,7 +8,7 @@ import type {
   CustomAlertRule,
   TriggeredAlert,
 } from '../src/types/market.ts';
-import { getMarketStatus, getSmartMoneySnapshot, getSwingLabSummary } from './dataService.ts';
+import { fetchCandles, getMarketStatus, getSmartMoneySnapshot, getSwingLabSummary } from './dataService.ts';
 import { getOptionChain } from './options.ts';
 import { FALLBACK_FNO_LOTS, getOptionBuySellSignals } from './optionSignals.ts';
 import { getOrbBreakoutScan } from './orb.ts';
@@ -36,7 +36,7 @@ import {
 import { CORE_MAP } from './universe.ts';
 import { getFnoLotSizeMap } from './upstox.ts';
 
-const MAX_ALERTS = 100;
+const MAX_ALERTS = 300;
 const COOLDOWN_MS = 30 * 60 * 1000; // 30 min cooldown per (symbol + ruleKey) to avoid spam
 
 const config: AlertScannerConfig = {
@@ -120,7 +120,9 @@ export async function sendTelegramText(htmlText: string): Promise<{ ok: boolean;
 async function emitAlert(
   dedupeKey: string,
   payload: Omit<TriggeredAlert, 'id' | 'time' | 'telegramSent'>,
-  bypassCooldown = false
+  bypassCooldown = false,
+  skipLiveTelegram = false,
+  customTimeIso?: string
 ): Promise<TriggeredAlert | null> {
   const now = Date.now();
   const prev = cooldowns.get(dedupeKey);
@@ -129,10 +131,10 @@ async function emitAlert(
   }
   cooldowns.set(dedupeKey, now);
 
-  const time = new Date(now).toISOString();
+  const time = customTimeIso || new Date(now).toISOString();
   let telegramSent = false;
 
-  if (config.telegramEnabled && getTelegramCreds().configured) {
+  if (!skipLiveTelegram && config.telegramEnabled && getTelegramCreds().configured) {
     const isOpt = payload.instrumentType === 'INDEX_OPT' || payload.instrumentType === 'STOCK_OPT';
     const badge = isOpt
       ? payload.side === 'BUY'
@@ -171,16 +173,72 @@ async function emitAlert(
     telegramSent,
   };
 
+  const label = item.contractLabel || item.sym;
+  const dupExists = alerts.some(
+    (a) => a.time === item.time && (a.contractLabel || a.sym) === label && a.side === item.side
+  );
+  if (dupExists) return null;
+
   alerts.unshift(item);
   if (alerts.length > MAX_ALERTS) alerts.length = MAX_ALERTS;
   recordAlertInJournal(item);
   return item;
 }
 
+async function resolveSession0930Anchor(sym: string, sessionDateIst: string): Promise<{ timeIso: string; price: number } | null> {
+  try {
+    const { candles } = await fetchCandles(sym, '5m');
+    const sessionBars = candles.filter(
+      (c) => new Date((c.time + 5.5 * 3600) * 1000).toISOString().slice(0, 10) === sessionDateIst
+    );
+    if (!sessionBars.length) return null;
+    // Target 09:30 IST (04:00 UTC) post-ORB bar, or 3rd bar of the session
+    const targetSec = Math.floor(Date.parse(`${sessionDateIst}T04:00:00.000Z`) / 1000);
+    const bar = sessionBars.find((b) => b.time >= targetSec) || sessionBars[Math.min(2, sessionBars.length - 1)];
+    if (!bar || !bar.close) return null;
+    return {
+      timeIso: new Date(bar.time * 1000).toISOString(),
+      price: Math.round(bar.close * 100) / 100,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function runAlertScan(options?: { manual?: boolean }): Promise<{ newAlerts: TriggeredAlert[] }> {
   if (scanInProgress) return { newAlerts: [] };
   scanInProgress = true;
   const newAlerts: TriggeredAlert[] = [];
+  const marketClosedManual = Boolean(options?.manual) && getMarketStatus() === 'closed';
+  let offHoursSessionDate: string | null = null;
+  const anchorCache = new Map<string, { timeIso: string; price: number } | null>();
+
+  const getAnchor = async (sym: string) => {
+    if (!marketClosedManual || !offHoursSessionDate) return null;
+    if (!anchorCache.has(sym)) {
+      anchorCache.set(sym, await resolveSession0930Anchor(sym, offHoursSessionDate));
+    }
+    return anchorCache.get(sym) || null;
+  };
+
+  let tgBurstCount = 0;
+  const shouldThrottleLiveTg = () => {
+    if (marketClosedManual) return true;
+    tgBurstCount++;
+    return tgBurstCount > 6;
+  };
+
+  if (marketClosedManual) {
+    try {
+      const nifty5m = await fetchCandles('NIFTY', '5m');
+      const lastBar = nifty5m.candles[nifty5m.candles.length - 1];
+      if (lastBar) {
+        offHoursSessionDate = new Date((lastBar.time + 5.5 * 3600) * 1000).toISOString().slice(0, 10);
+      }
+    } catch {
+      offHoursSessionDate = null;
+    }
+  }
 
   try {
     const [sm, lotMap] = await Promise.all([
@@ -258,21 +316,23 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
       const sellCands: typeof sm.stocks = [];
 
       for (const st of sm.stocks) {
-        const nearHigh = st.high > 0 && st.ltp >= st.high * 0.996;
-        const nearLow = st.low > 0 && st.ltp <= st.low * 1.004;
+        const nearHigh = st.high > 0 && st.ltp >= st.high * 0.992;
+        const nearLow = st.low > 0 && st.ltp <= st.low * 1.008;
 
-        if (st.pct >= thresh && st.fromOpen >= Math.min(1.0, thresh * 0.5) && nearHigh) {
+        if (st.pct >= thresh && st.fromOpen >= Math.min(0.8, thresh * 0.45) && nearHigh) {
           buyCands.push(st);
-        } else if (st.pct <= -thresh && st.fromOpen <= -Math.min(1.0, thresh * 0.5) && nearLow) {
+        } else if (st.pct <= -thresh && st.fromOpen <= -Math.min(0.8, thresh * 0.45) && nearLow) {
           sellCands.push(st);
         }
       }
 
-      // Limit per-scan burst to top 5 strongest buys and top 5 steepest sells to keep alerts high-signal
+      // Log all qualifying intraday momentum movers (up to 25 each side) so Post-Market captures full breadth
       buyCands.sort((a, b) => b.pct - a.pct);
       sellCands.sort((a, b) => a.pct - b.pct);
 
-      for (const st of buyCands.slice(0, 5)) {
+      for (const st of buyCands.slice(0, 25)) {
+        const anchor = await getAnchor(st.sym);
+        const entry = anchor?.price ?? st.ltp;
         const created = await emitAlert(
           `mom:BUY:${st.sym}`,
           {
@@ -283,24 +343,28 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             category: 'MOMENTUM',
             title: `Strong Open Buying Surge (≥ +${thresh}%)`,
             detail: `Trading near Day High (₹${st.high.toFixed(2)}) with +${st.fromOpen.toFixed(2)}% move since open`,
-            ltp: st.ltp,
+            ltp: entry,
             pct: st.pct,
             fromOpen: st.fromOpen,
             source: sm.source,
             instrumentType: 'EQUITY',
             contractLabel: st.sym,
-            entryPrice: st.ltp,
-            stopLoss: Math.round(st.ltp * 0.99 * 100) / 100,
-            target1: Math.round(st.ltp * 1.015 * 100) / 100,
-            target2: Math.round(st.ltp * 1.025 * 100) / 100,
-            lotSize: resolveLot(st.sym, st.ltp),
+            entryPrice: entry,
+            stopLoss: Math.round(entry * 0.99 * 100) / 100,
+            target1: Math.round(entry * 1.015 * 100) / 100,
+            target2: Math.round(entry * 1.025 * 100) / 100,
+            lotSize: resolveLot(st.sym, entry),
           },
-          Boolean(options?.manual)
+          Boolean(options?.manual),
+          shouldThrottleLiveTg(),
+          anchor?.timeIso
         );
         if (created) newAlerts.push(created);
       }
 
-      for (const st of sellCands.slice(0, 5)) {
+      for (const st of sellCands.slice(0, 25)) {
+        const anchor = await getAnchor(st.sym);
+        const entry = anchor?.price ?? st.ltp;
         const created = await emitAlert(
           `mom:SELL:${st.sym}`,
           {
@@ -311,19 +375,21 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             category: 'MOMENTUM',
             title: `Heavy Open Selling Breakdown (≤ -${thresh}%)`,
             detail: `Trading near Day Low (₹${st.low.toFixed(2)}) with ${st.fromOpen.toFixed(2)}% drop since open`,
-            ltp: st.ltp,
+            ltp: entry,
             pct: st.pct,
             fromOpen: st.fromOpen,
             source: sm.source,
             instrumentType: 'EQUITY',
             contractLabel: st.sym,
-            entryPrice: st.ltp,
-            stopLoss: Math.round(st.ltp * 1.01 * 100) / 100,
-            target1: Math.round(st.ltp * 0.985 * 100) / 100,
-            target2: Math.round(st.ltp * 0.975 * 100) / 100,
-            lotSize: resolveLot(st.sym, st.ltp),
+            entryPrice: entry,
+            stopLoss: Math.round(entry * 1.01 * 100) / 100,
+            target1: Math.round(entry * 0.985 * 100) / 100,
+            target2: Math.round(entry * 0.975 * 100) / 100,
+            lotSize: resolveLot(st.sym, entry),
           },
-          Boolean(options?.manual)
+          Boolean(options?.manual),
+          shouldThrottleLiveTg(),
+          anchor?.timeIso
         );
         if (created) newAlerts.push(created);
       }
@@ -337,6 +403,8 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
           const q = quoteBySym.get(item.sym);
           if (!q || !item.trigger) continue;
           if (q.ltp >= item.trigger) {
+            const anchor = await getAnchor(item.sym);
+            const entry = anchor?.price ?? q.ltp;
             const created = await emitAlert(
               `vcp:BUY:${item.sym}`,
               {
@@ -347,12 +415,21 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 category: 'SWING_VCP',
                 title: `VCP Buy Trigger Crossed (₹${item.trigger.toFixed(2)})`,
                 detail: `Stop ₹${item.stop.toFixed(2)} · 3R Target ₹${item.target.toFixed(2)} · Risk ${item.riskPct.toFixed(1)}%`,
-                ltp: q.ltp,
+                ltp: entry,
                 pct: q.pct,
                 fromOpen: q.fromOpen,
                 source: sm.source,
+                instrumentType: 'EQUITY',
+                contractLabel: item.sym,
+                entryPrice: entry,
+                stopLoss: Math.round(item.stop * 100) / 100,
+                target1: Math.round(item.target * 100) / 100,
+                target2: Math.round(item.target * 1.03 * 100) / 100,
+                lotSize: resolveLot(item.sym, entry),
               },
-              Boolean(options?.manual)
+              Boolean(options?.manual),
+              shouldThrottleLiveTg(),
+              anchor?.timeIso
             );
             if (created) newAlerts.push(created);
           }
@@ -361,6 +438,8 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
           const q = quoteBySym.get(item.sym);
           if (!q) continue;
           if (item.target && q.ltp >= item.target) {
+            const anchor = await getAnchor(item.sym);
+            const entry = anchor?.price ?? q.ltp;
             const created = await emitAlert(
               `vcp:TGT:${item.sym}`,
               {
@@ -371,15 +450,26 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 category: 'SWING_VCP',
                 title: `VCP 3R Profit Target Reached (₹${item.target.toFixed(2)})`,
                 detail: `Open VCP swing position hit its 3R exit target`,
-                ltp: q.ltp,
+                ltp: entry,
                 pct: q.pct,
                 fromOpen: q.fromOpen,
                 source: sm.source,
+                instrumentType: 'EQUITY',
+                contractLabel: item.sym,
+                entryPrice: entry,
+                stopLoss: Math.round(entry * 1.01 * 100) / 100,
+                target1: Math.round(entry * 0.985 * 100) / 100,
+                target2: Math.round(entry * 0.975 * 100) / 100,
+                lotSize: resolveLot(item.sym, entry),
               },
-              Boolean(options?.manual)
+              Boolean(options?.manual),
+              shouldThrottleLiveTg(),
+              anchor?.timeIso
             );
             if (created) newAlerts.push(created);
           } else if (item.stop && q.ltp <= item.stop) {
+            const anchor = await getAnchor(item.sym);
+            const entry = anchor?.price ?? q.ltp;
             const created = await emitAlert(
               `vcp:STOP:${item.sym}`,
               {
@@ -390,12 +480,21 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 category: 'SWING_VCP',
                 title: `VCP Stop Loss Hit (₹${item.stop.toFixed(2)})`,
                 detail: `Open VCP swing position breached protective stop level`,
-                ltp: q.ltp,
+                ltp: entry,
                 pct: q.pct,
                 fromOpen: q.fromOpen,
                 source: sm.source,
+                instrumentType: 'EQUITY',
+                contractLabel: item.sym,
+                entryPrice: entry,
+                stopLoss: Math.round(entry * 1.01 * 100) / 100,
+                target1: Math.round(entry * 0.985 * 100) / 100,
+                target2: Math.round(entry * 0.975 * 100) / 100,
+                lotSize: resolveLot(item.sym, entry),
               },
-              Boolean(options?.manual)
+              Boolean(options?.manual),
+              shouldThrottleLiveTg(),
+              anchor?.timeIso
             );
             if (created) newAlerts.push(created);
           }
@@ -423,6 +522,8 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
           const pct = q?.pct ?? 0;
           const fromOpen = q?.fromOpen ?? 0;
           const netPutWriting = summary.totalPutOiChg - summary.totalCallOiChg;
+          const anchor = await getAnchor(idxSym);
+          const entry = anchor?.price ?? spot;
 
           // Bullish Put Writing Surge or sharp upward PCR shift / Call Short Covering
           if (
@@ -446,12 +547,21 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 category: 'OPTION_OI',
                 title: `Bullish Option OI Shift · ${reason}`,
                 detail: `Max Pain ${summary.maxPain ?? '—'} · Put Support ${summary.maxPutOiStrike ?? '—'} · Call Resistance ${summary.maxCallOiStrike ?? '—'}`,
-                ltp: spot,
+                ltp: entry,
                 pct,
                 fromOpen,
                 source: 'upstox',
+                instrumentType: 'EQUITY',
+                contractLabel: idxSym,
+                entryPrice: entry,
+                stopLoss: Math.round(entry * 0.994 * 100) / 100,
+                target1: Math.round(entry * 1.008 * 100) / 100,
+                target2: Math.round(entry * 1.014 * 100) / 100,
+                lotSize: resolveLot(idxSym, entry),
               },
-              Boolean(options?.manual)
+              Boolean(options?.manual),
+              shouldThrottleLiveTg(),
+              anchor?.timeIso
             );
             if (created) newAlerts.push(created);
           } else if (
@@ -476,12 +586,21 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 category: 'OPTION_OI',
                 title: `Bearish Option OI Shift · ${reason}`,
                 detail: `Max Pain ${summary.maxPain ?? '—'} · Call Resistance ${summary.maxCallOiStrike ?? '—'} · Put Support ${summary.maxPutOiStrike ?? '—'}`,
-                ltp: spot,
+                ltp: entry,
                 pct,
                 fromOpen,
                 source: 'upstox',
+                instrumentType: 'EQUITY',
+                contractLabel: idxSym,
+                entryPrice: entry,
+                stopLoss: Math.round(entry * 1.006 * 100) / 100,
+                target1: Math.round(entry * 0.992 * 100) / 100,
+                target2: Math.round(entry * 0.986 * 100) / 100,
+                lotSize: resolveLot(idxSym, entry),
               },
-              Boolean(options?.manual)
+              Boolean(options?.manual),
+              shouldThrottleLiveTg(),
+              anchor?.timeIso
             );
             if (created) newAlerts.push(created);
           }
@@ -491,15 +610,15 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
       }
     }
 
-    // 5. Evaluate 15m Opening Range Breakout (ORB), VWAP Cross & Volume Spike signals
+    // 5. Evaluate 15m Opening Range Breakout (ORB), VWAP Cross & Volume Spike signals (all qualifying signals)
     if (config.autoOrbVwap) {
       try {
         const orbScan = await getOrbBreakoutScan(Boolean(options?.manual));
-        const topSignals = orbScan.signals
-          .filter((s) => s.highConviction || s.signal === 'VWAP_UP' || s.signal === 'VWAP_DOWN')
-          .slice(0, 6);
+        const topSignals = orbScan.signals.slice(0, 25);
 
         for (const sig of topSignals) {
+          const anchor = await getAnchor(sig.sym);
+          const entry = anchor?.price ?? sig.ltp;
           const levelText =
             sig.side === 'BUY'
               ? `15m ORB High ₹${sig.orbHigh.toLocaleString('en-IN')}`
@@ -514,28 +633,30 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
               category: 'ORB_VWAP',
               title: `${sig.signalLabel} (${sig.volSpike.toFixed(1)}x Vol)`,
               detail: `${levelText} · VWAP ₹${sig.vwap.toLocaleString('en-IN')} (${sig.vwapDistPct >= 0 ? '+' : ''}${sig.vwapDistPct.toFixed(2)}%)`,
-              ltp: sig.ltp,
+              ltp: entry,
               pct: sig.pct,
               fromOpen: sig.fromOpen,
               source: orbScan.source,
               instrumentType: 'EQUITY',
               contractLabel: sig.sym,
-              entryPrice: sig.ltp,
+              entryPrice: entry,
               stopLoss:
                 sig.side === 'BUY'
-                  ? Math.round(sig.ltp * 0.99 * 100) / 100
-                  : Math.round(sig.ltp * 1.01 * 100) / 100,
+                  ? Math.round(entry * 0.99 * 100) / 100
+                  : Math.round(entry * 1.01 * 100) / 100,
               target1:
                 sig.side === 'BUY'
-                  ? Math.round(sig.ltp * 1.015 * 100) / 100
-                  : Math.round(sig.ltp * 0.985 * 100) / 100,
+                  ? Math.round(entry * 1.015 * 100) / 100
+                  : Math.round(entry * 0.985 * 100) / 100,
               target2:
                 sig.side === 'BUY'
-                  ? Math.round(sig.ltp * 1.025 * 100) / 100
-                  : Math.round(sig.ltp * 0.975 * 100) / 100,
-              lotSize: resolveLot(sig.sym, sig.ltp),
+                  ? Math.round(entry * 1.025 * 100) / 100
+                  : Math.round(entry * 0.975 * 100) / 100,
+              lotSize: resolveLot(sig.sym, entry),
             },
-            Boolean(options?.manual)
+            Boolean(options?.manual),
+            shouldThrottleLiveTg(),
+            anchor?.timeIso
           );
           if (created) newAlerts.push(created);
         }
@@ -544,18 +665,38 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
       }
     }
 
-    // 6. Evaluate Index Option & Stock Option BUY/SELL suggestions
+    // 6. Evaluate Index Option & Stock Option BUY/SELL suggestions (ALL HIGH & MEDIUM conviction signals)
     if (config.autoOptionSignals) {
       try {
         const optScan = await getOptionBuySellSignals(Boolean(options?.manual));
-        const topIndexOpts = optScan.signals
-          .filter((s) => s.segment === 'INDEX' && (s.conviction === 'HIGH' || Boolean(options?.manual)))
-          .slice(0, 3);
-        const topStockOpts = optScan.signals
-          .filter((s) => s.segment === 'STOCK' && (s.conviction === 'HIGH' || Boolean(options?.manual)))
-          .slice(0, 4);
+        const allOptSignals = optScan.signals.slice(0, 25);
 
-        for (const sig of [...topIndexOpts, ...topStockOpts]) {
+        for (const sig of allOptSignals) {
+          const anchor = await getAnchor(sig.sym);
+          const delta = sig.delta ?? 0.5;
+          let entry = sig.entryPrice;
+          let sl = sig.stopLoss;
+          let t1 = sig.target1;
+          let t2 = sig.target2;
+          let underlyingEntry = sig.spot;
+
+          if (anchor && anchor.price > 0 && sig.spot > 0) {
+            const spotDiff = anchor.price - sig.spot;
+            const optDiff = sig.optionType === 'CE' ? spotDiff * delta : -spotDiff * delta;
+            const minOpt = Math.max(1, Math.round(sig.entryPrice * 0.35 * 20) / 20);
+            entry = Math.max(minOpt, Math.round((sig.entryPrice + optDiff) * 20) / 20);
+            underlyingEntry = anchor.price;
+            if (sig.action === 'BUY') {
+              sl = Math.max(0.25, Math.min(Math.round((entry - 0.15) * 20) / 20, Math.round(entry * 0.75 * 20) / 20));
+              t1 = Math.round(entry * 1.38 * 20) / 20;
+              t2 = Math.round(entry * 1.7 * 20) / 20;
+            } else {
+              sl = Math.round(entry * 1.32 * 20) / 20;
+              t1 = Math.max(0.25, Math.round(entry * 0.62 * 20) / 20);
+              t2 = Math.max(0.25, Math.round(entry * 0.35 * 20) / 20);
+            }
+          }
+
           const created = await emitAlert(
             `optsig:${sig.segment}:${sig.sym}:${sig.action}:${sig.optionType}:${sig.strike}`,
             {
@@ -565,8 +706,8 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
               side: sig.action,
               category: 'OPTION_SIGNAL',
               title: `${sig.action} ${sig.contractLabel} (${sig.conviction} · 1 Lot = ${sig.lotSize})`,
-              detail: `Entry ₹${sig.entryPrice} · SL ₹${sig.stopLoss} · T1 ₹${sig.target1} · T2 ₹${sig.target2} · ${sig.rationale}`,
-              ltp: sig.entryPrice,
+              detail: `Entry ₹${entry} · SL ₹${sl} · T1 ₹${t1} · T2 ₹${t2} · ${sig.rationale}`,
+              ltp: entry,
               pct: sig.spotPct,
               fromOpen: sig.fromOpen,
               source: optScan.source,
@@ -576,21 +717,35 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
               strike: sig.strike,
               expiry: sig.expiry,
               optionInstrumentKey: sig.instrumentKey,
-              underlyingEntry: sig.spot,
-              entryPrice: sig.entryPrice,
-              stopLoss: sig.stopLoss,
-              target1: sig.target1,
-              target2: sig.target2,
+              underlyingEntry,
+              entryPrice: entry,
+              stopLoss: sl,
+              target1: t1,
+              target2: t2,
               lotSize: sig.lotSize,
-              delta: sig.delta ?? 0.5,
+              delta,
             },
-            Boolean(options?.manual)
+            Boolean(options?.manual),
+            shouldThrottleLiveTg(),
+            anchor?.timeIso
           );
           if (created) newAlerts.push(created);
         }
       } catch {
         // Tolerate transient option scanner errors
       }
+    }
+
+    // If excess signals fired during a live burst scan, deliver one consolidated Telegram summary
+    if (!marketClosedManual && newAlerts.length > 6 && config.telegramEnabled && getTelegramCreds().configured) {
+      const remainder = newAlerts.slice(6);
+      const summaryLines = remainder.map((a) => {
+        const lbl = escapeHtml(a.contractLabel || a.sym);
+        return `• <b>${a.side} ${lbl}</b> @ ₹${a.ltp.toLocaleString('en-IN')}${a.stopLoss ? ` · SL ₹${a.stopLoss}` : ''}${a.target1 ? ` · T1 ₹${a.target1}` : ''}`;
+      });
+      await sendTelegramText(
+        [`<b>📡 +${remainder.length} Additional Scan Signals Logged</b>`, ...summaryLines.slice(0, 20)].join('\n')
+      );
     }
   } finally {
     scanInProgress = false;

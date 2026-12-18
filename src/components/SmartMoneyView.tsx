@@ -312,7 +312,7 @@ export function SmartMoneyView({ data, loading, error, onSelectSymbol, onRefresh
                 <button
                   key={st.sym}
                   onClick={() => onSelectSymbol(st.sym, '1d')}
-                  className="grid w-full min-h-[44px] grid-cols-[110px_1fr_76px_70px] items-center gap-2 py-2 text-left hover:bg-[#f7f9fc]"
+                  className="grid w-full min-h-[44px] grid-cols-[minmax(88px,1fr)_minmax(44px,1.1fr)_auto_auto] items-center gap-2 py-2 text-left hover:bg-[#f7f9fc] sm:grid-cols-[120px_1fr_80px_72px]"
                 >
                   <div className="min-w-0">
                     <div className="truncate text-xs font-bold text-[#141a26]">{st.sym}</div>
@@ -321,10 +321,10 @@ export function SmartMoneyView({ data, loading, error, onSelectSymbol, onRefresh
                   <div className="h-2 w-full overflow-hidden rounded-xs bg-[#eef1f5]">
                     <div className="h-full bg-[#22a05a]" style={{ width: `${barW}%` }} />
                   </div>
-                  <div className="text-right font-mono text-xs font-semibold text-[#141a26] tabular-nums">
+                  <div className="text-right font-mono text-xs font-semibold text-[#141a26] tabular-nums whitespace-nowrap">
                     {fmtInr(st.ltp)}
                   </div>
-                  <div className={`text-right font-mono text-xs font-bold tabular-nums ${moveTone(st.pct)}`}>
+                  <div className={`text-right font-mono text-xs font-bold tabular-nums whitespace-nowrap ${moveTone(st.pct)}`}>
                     {fmtPct(st.pct)}
                   </div>
                 </button>
@@ -345,7 +345,7 @@ export function SmartMoneyView({ data, loading, error, onSelectSymbol, onRefresh
                 <button
                   key={st.sym}
                   onClick={() => onSelectSymbol(st.sym, '1d')}
-                  className="grid w-full min-h-[44px] grid-cols-[110px_1fr_76px_70px] items-center gap-2 py-2 text-left hover:bg-[#f7f9fc]"
+                  className="grid w-full min-h-[44px] grid-cols-[minmax(88px,1fr)_minmax(44px,1.1fr)_auto_auto] items-center gap-2 py-2 text-left hover:bg-[#f7f9fc] sm:grid-cols-[120px_1fr_80px_72px]"
                 >
                   <div className="min-w-0">
                     <div className="truncate text-xs font-bold text-[#141a26]">{st.sym}</div>
@@ -354,10 +354,10 @@ export function SmartMoneyView({ data, loading, error, onSelectSymbol, onRefresh
                   <div className="flex h-2 w-full justify-end overflow-hidden rounded-xs bg-[#eef1f5]">
                     <div className="h-full bg-[#dc3f54]" style={{ width: `${barW}%` }} />
                   </div>
-                  <div className="text-right font-mono text-xs font-semibold text-[#141a26] tabular-nums">
+                  <div className="text-right font-mono text-xs font-semibold text-[#141a26] tabular-nums whitespace-nowrap">
                     {fmtInr(st.ltp)}
                   </div>
-                  <div className={`text-right font-mono text-xs font-bold tabular-nums ${moveTone(st.pct)}`}>
+                  <div className={`text-right font-mono text-xs font-bold tabular-nums whitespace-nowrap ${moveTone(st.pct)}`}>
                     {fmtPct(st.pct)}
                   </div>
                 </button>
@@ -376,13 +376,13 @@ export function SmartMoneyView({ data, loading, error, onSelectSymbol, onRefresh
               Showing {displayedStocks.length} stocks · Tap any row for Candlestick Chart, Smart Money Zones &amp; Research Note
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
             <input
               type="text"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
               placeholder="Filter symbol or sector..."
-              className="min-h-[38px] w-48 rounded-md border border-[#d9dee6] bg-[#f8f9fb] px-3 text-xs text-[#141a26] placeholder-[#8a93a6] focus:border-[#2563eb] focus:bg-white focus:outline-none"
+              className="min-h-[38px] w-full rounded-md border border-[#d9dee6] bg-[#f8f9fb] px-3 text-xs text-[#141a26] placeholder-[#8a93a6] focus:border-[#2563eb] focus:bg-white focus:outline-none sm:w-48"
             />
             <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
               {([
