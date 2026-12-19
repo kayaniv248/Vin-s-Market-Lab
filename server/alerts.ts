@@ -6,6 +6,7 @@ import type {
   AlertSide,
   AlertsStateResponse,
   CustomAlertRule,
+  TelegramDiscoveredChat,
   TriggeredAlert,
 } from '../src/types/market.ts';
 import { fetchCandles, getMarketStatus, getSmartMoneySnapshot, getSwingLabSummary } from './dataService.ts';
@@ -16,9 +17,11 @@ import {
   clearAlertJournal,
   getJournalAlerts,
   recordAlertInJournal,
+  renderPostMarketPreviewPng,
   runPostMarketAnalysis,
   sendPostMarketTelegramReport,
   startPostMarketScheduler,
+  updateJournalTelegramSent,
 } from './postMarket.ts';
 import {
   getMorningStatus,
@@ -31,6 +34,9 @@ import {
   BROKER_DEFINITIONS,
   getAppSettings,
   getPersistedAlertOverrides,
+  getTelegramRecipients,
+  normalizeTelegramChatId,
+  recordRecipientDeliveryStatus,
   savePersistedAlertConfig,
 } from './settings.ts';
 import { CORE_MAP } from './universe.ts';
@@ -66,10 +72,29 @@ let lastTelegramBotUsername: string | null = null;
 let scannerStarted = false;
 let scanInProgress = false;
 
+export function getPrimaryEnvChatIds(): string[] {
+  const raw = (process.env.TELEGRAM_CHAT_ID || '').trim();
+  if (!raw) return [];
+  const parts = raw
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return Array.from(new Set(parts));
+}
+
 function getTelegramCreds() {
   const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-  const chatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
-  return { token, chatId, configured: Boolean(token && chatId) };
+  const primaryChatIds = getPrimaryEnvChatIds();
+  const recipients = getTelegramRecipients();
+  const activeRecipientIds = recipients.filter((r) => r.active).map((r) => r.chatId);
+  const targetChatIds = Array.from(new Set([...primaryChatIds, ...activeRecipientIds]));
+  return {
+    token,
+    primaryChatIds,
+    recipients,
+    targetChatIds,
+    configured: Boolean(token && targetChatIds.length > 0),
+  };
 }
 
 function escapeHtml(str: string): string {
@@ -84,44 +109,287 @@ function istTimeLabel(iso: string): string {
   return `${d.toISOString().slice(11, 16)} IST`;
 }
 
-export async function sendTelegramText(htmlText: string): Promise<{ ok: boolean; error?: string }> {
-  const { token, chatId, configured } = getTelegramCreds();
-  if (!configured) {
-    return { ok: false, error: 'Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Settings → Secrets first.' };
-  }
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: htmlText,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
-    const json: any = await res.json().catch(() => ({}));
-    if (!res.ok || !json.ok) {
-      const msg = String(json?.description || `Telegram HTTP ${res.status}`);
-      lastTelegramError = msg;
-      return { ok: false, error: msg };
+function formatTelegramError(rawMsg: string, chatId?: string): string {
+  const lower = rawMsg.toLowerCase();
+  const botRef = lastTelegramBotUsername || 'your bot';
+  if (lower.includes('chat not found')) {
+    if (chatId?.startsWith('@')) {
+      return `Chat not found for ${chatId} — personal @usernames cannot receive bot DMs (only public @channels work). Ask the user to tap Start on ${botRef}, then use Detect Users.`;
     }
+    if (chatId?.startsWith('-')) {
+      return `Group/Channel not found (${chatId}) — add ${botRef} to the group/channel (as Admin for channels) and check the -100 prefix.`;
+    }
+    return `Chat not found — ask this user to open ${botRef} in Telegram and tap Start first, and verify it's a numeric Chat ID (not a phone number).`;
+  }
+  if (lower.includes('blocked by the user')) {
+    return `User blocked ${botRef} in Telegram — ask them to unblock and tap Start again.`;
+  }
+  if (lower.includes('user is deactivated')) {
+    return 'This Telegram account has been deactivated.';
+  }
+  if (lower.includes('administrator rights') || lower.includes('not enough rights')) {
+    return `Promote ${botRef} to Admin in this Group/Channel so it can send messages.`;
+  }
+  return rawMsg;
+}
+
+const chatSendChains = new Map<string, Promise<void>>();
+const lastChatSendMs = new Map<string, number>();
+
+async function paceChatSend<T>(chatId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = chatSendChains.get(chatId) || Promise.resolve();
+  const minGapMs = chatId.startsWith('-') ? 1200 : 250;
+  let result!: T;
+  let thrown: unknown = null;
+  let hasError = false;
+
+  const next = prev.then(async () => {
+    const last = lastChatSendMs.get(chatId) || 0;
+    const waitMs = minGapMs - (Date.now() - last);
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    try {
+      result = await fn();
+    } catch (err) {
+      hasError = true;
+      thrown = err;
+    } finally {
+      lastChatSendMs.set(chatId, Date.now());
+    }
+  });
+
+  chatSendChains.set(
+    chatId,
+    next.catch(() => {})
+  );
+  await next;
+  if (hasError) throw thrown;
+  return result;
+}
+
+async function deliverSingleTelegramMessage(
+  token: string,
+  chatId: string,
+  htmlText: string
+): Promise<{ chatId: string; ok: boolean; error?: string }> {
+  const maxAttempts = 4;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const { res, json } = await paceChatSend(chatId, async () => {
+        const response = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: htmlText,
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        const body: any = await response.json().catch(() => ({}));
+        return { res: response, json: body };
+      });
+
+      if (res.status === 429 && attempt < maxAttempts - 1) {
+        const retrySec = Number(json?.parameters?.retry_after || 2);
+        await new Promise((r) =>
+          setTimeout(r, Math.min(35_000, Math.max(1000, retrySec * 1000 + 350)))
+        );
+        continue;
+      }
+
+      if (!res.ok || !json.ok) {
+        const raw = String(json?.description || `Telegram HTTP ${res.status}`);
+        const msg = formatTelegramError(raw, chatId);
+        recordRecipientDeliveryStatus(chatId, false, msg);
+        return { chatId, ok: false, error: msg };
+      }
+      recordRecipientDeliveryStatus(chatId, true);
+      return { chatId, ok: true };
+    } catch (err: any) {
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        continue;
+      }
+      const msg = err?.message || 'Telegram request failed';
+      recordRecipientDeliveryStatus(chatId, false, msg);
+      return { chatId, ok: false, error: msg };
+    }
+  }
+  return { chatId, ok: false, error: 'Telegram delivery failed after retries' };
+}
+
+export async function sendTelegramText(
+  htmlText: string,
+  options?: { targetChatId?: string }
+): Promise<{ ok: boolean; error?: string; deliveredCount?: number; totalTargets?: number }> {
+  const { token, targetChatIds } = getTelegramCreds();
+  if (!token) {
+    return { ok: false, error: 'Add TELEGRAM_BOT_TOKEN in AI Studio Settings → Secrets first.' };
+  }
+  const explicit = options?.targetChatId ? String(options.targetChatId).trim() : '';
+  const targets = explicit ? [explicit] : targetChatIds;
+  if (targets.length === 0) {
+    return {
+      ok: false,
+      error: 'Add at least one recipient Chat ID (via TELEGRAM_CHAT_ID Secret or the Multi-User Recipients list).',
+      deliveredCount: 0,
+      totalTargets: 0,
+    };
+  }
+
+  let deliveredCount = 0;
+  let firstError: string | undefined;
+
+  for (let i = 0; i < targets.length; i += 5) {
+    const batch = targets.slice(i, i + 5);
+    const settled = await Promise.all(
+      batch.map((chatId) => deliverSingleTelegramMessage(token, chatId, htmlText))
+    );
+    for (const r of settled) {
+      if (r.ok) {
+        deliveredCount++;
+      } else if (!firstError && r.error) {
+        firstError = r.error;
+      }
+    }
+  }
+
+  if (deliveredCount > 0) {
     lastTelegramSentAt = new Date().toISOString();
     lastTelegramError = null;
-    return { ok: true };
-  } catch (err: any) {
-    const msg = err?.message || 'Telegram request failed';
-    lastTelegramError = msg;
-    return { ok: false, error: msg };
+    return {
+      ok: true,
+      deliveredCount,
+      totalTargets: targets.length,
+    };
   }
+
+  lastTelegramError = firstError || 'Telegram delivery failed';
+  return {
+    ok: false,
+    error: lastTelegramError,
+    deliveredCount: 0,
+    totalTargets: targets.length,
+  };
+}
+
+async function deliverSingleTelegramPhoto(
+  token: string,
+  chatId: string,
+  pngBuffer: Buffer,
+  captionHtml: string,
+  filename: string
+): Promise<{ chatId: string; ok: boolean; error?: string }> {
+  const safeCaption = captionHtml.slice(0, 1020);
+  const maxAttempts = 4;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const { res, json } = await paceChatSend(chatId, async () => {
+        const form = new FormData();
+        form.append('chat_id', chatId);
+        form.append('photo', new Blob([new Uint8Array(pngBuffer)], { type: 'image/png' }), filename);
+        if (safeCaption) {
+          form.append('caption', safeCaption);
+          form.append('parse_mode', 'HTML');
+        }
+
+        const response = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendPhoto`, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(15000),
+        });
+        const body: any = await response.json().catch(() => ({}));
+        return { res: response, json: body };
+      });
+      if (res.status === 429 && attempt < maxAttempts - 1) {
+        const retrySec = Number(json?.parameters?.retry_after || 2);
+        await new Promise((r) =>
+          setTimeout(r, Math.min(35_000, Math.max(1000, retrySec * 1000 + 350)))
+        );
+        continue;
+      }
+      if (!res.ok || !json.ok) {
+        const raw = String(json?.description || `Telegram HTTP ${res.status}`);
+        const msg = formatTelegramError(raw, chatId);
+        recordRecipientDeliveryStatus(chatId, false, msg);
+        return { chatId, ok: false, error: msg };
+      }
+      recordRecipientDeliveryStatus(chatId, true);
+      return { chatId, ok: true };
+    } catch (err: any) {
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        continue;
+      }
+      const msg = err?.message || 'Telegram photo upload failed';
+      recordRecipientDeliveryStatus(chatId, false, msg);
+      return { chatId, ok: false, error: msg };
+    }
+  }
+  return { chatId, ok: false, error: 'Telegram photo upload failed after retries' };
+}
+
+export async function sendTelegramPhoto(
+  pngBuffer: Buffer,
+  captionHtml = '',
+  options?: { filename?: string; targetChatId?: string }
+): Promise<{ ok: boolean; error?: string; deliveredCount?: number; totalTargets?: number }> {
+  const { token, targetChatIds } = getTelegramCreds();
+  if (!token) {
+    return { ok: false, error: 'Add TELEGRAM_BOT_TOKEN in AI Studio Settings → Secrets first.' };
+  }
+  const explicit = options?.targetChatId ? String(options.targetChatId).trim() : '';
+  const targets = explicit ? [explicit] : targetChatIds;
+  if (targets.length === 0) {
+    return {
+      ok: false,
+      error: 'Add at least one recipient Chat ID (via TELEGRAM_CHAT_ID Secret or the Multi-User Recipients list).',
+      deliveredCount: 0,
+      totalTargets: 0,
+    };
+  }
+
+  const filename = options?.filename || 'report.png';
+  let deliveredCount = 0;
+  let firstError: string | undefined;
+
+  for (let i = 0; i < targets.length; i += 5) {
+    const batch = targets.slice(i, i + 5);
+    const settled = await Promise.all(
+      batch.map((chatId) => deliverSingleTelegramPhoto(token, chatId, pngBuffer, captionHtml, filename))
+    );
+    for (const r of settled) {
+      if (r.ok) {
+        deliveredCount++;
+      } else if (!firstError && r.error) {
+        firstError = r.error;
+      }
+    }
+  }
+
+  if (deliveredCount > 0) {
+    lastTelegramSentAt = new Date().toISOString();
+    lastTelegramError = null;
+    return { ok: true, deliveredCount, totalTargets: targets.length };
+  }
+
+  lastTelegramError = firstError || 'Telegram photo delivery failed';
+  return {
+    ok: false,
+    error: lastTelegramError,
+    deliveredCount: 0,
+    totalTargets: targets.length,
+  };
 }
 
 async function emitAlert(
   dedupeKey: string,
   payload: Omit<TriggeredAlert, 'id' | 'time' | 'telegramSent'>,
   bypassCooldown = false,
-  skipLiveTelegram = false,
+  skipLiveTelegram: boolean | (() => boolean) = false,
   customTimeIso?: string
 ): Promise<TriggeredAlert | null> {
   const now = Date.now();
@@ -129,12 +397,21 @@ async function emitAlert(
   if (!bypassCooldown && prev && now - prev < COOLDOWN_MS) {
     return null;
   }
-  cooldowns.set(dedupeKey, now);
 
   const time = customTimeIso || new Date(now).toISOString();
+  const label = payload.contractLabel || payload.sym;
+  const dupExists = alerts.some(
+    (a) => a.time === time && (a.contractLabel || a.sym) === label && a.side === payload.side
+  );
+  if (dupExists) return null;
+
+  cooldowns.set(dedupeKey, now);
+
+  // Evaluate throttle only AFTER cooldown & duplicate checks pass so skipped alerts never burn burst quota
+  const shouldSkipLiveTg = typeof skipLiveTelegram === 'function' ? skipLiveTelegram() : skipLiveTelegram;
   let telegramSent = false;
 
-  if (!skipLiveTelegram && config.telegramEnabled && getTelegramCreds().configured) {
+  if (!shouldSkipLiveTg && config.telegramEnabled && getTelegramCreds().configured) {
     const isOpt = payload.instrumentType === 'INDEX_OPT' || payload.instrumentType === 'STOCK_OPT';
     const badge = isOpt
       ? payload.side === 'BUY'
@@ -172,12 +449,6 @@ async function emitAlert(
     time,
     telegramSent,
   };
-
-  const label = item.contractLabel || item.sym;
-  const dupExists = alerts.some(
-    (a) => a.time === item.time && (a.contractLabel || a.sym) === label && a.side === item.side
-  );
-  if (dupExists) return null;
 
   alerts.unshift(item);
   if (alerts.length > MAX_ALERTS) alerts.length = MAX_ALERTS;
@@ -222,10 +493,18 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
   };
 
   let tgBurstCount = 0;
+  const throttledNewAlerts: TriggeredAlert[] = [];
   const shouldThrottleLiveTg = () => {
     if (marketClosedManual) return true;
     tgBurstCount++;
     return tgBurstCount > 6;
+  };
+  const trackCreated = (created: TriggeredAlert | null) => {
+    if (!created) return;
+    newAlerts.push(created);
+    if (!marketClosedManual && !created.telegramSent && !created.isExitAlert) {
+      throttledNewAlerts.push(created);
+    }
   };
 
   if (marketClosedManual) {
@@ -356,10 +635,10 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             lotSize: resolveLot(st.sym, entry),
           },
           Boolean(options?.manual),
-          shouldThrottleLiveTg(),
+          shouldThrottleLiveTg,
           anchor?.timeIso
         );
-        if (created) newAlerts.push(created);
+        trackCreated(created);
       }
 
       for (const st of sellCands.slice(0, 25)) {
@@ -388,10 +667,10 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             lotSize: resolveLot(st.sym, entry),
           },
           Boolean(options?.manual),
-          shouldThrottleLiveTg(),
+          shouldThrottleLiveTg,
           anchor?.timeIso
         );
-        if (created) newAlerts.push(created);
+        trackCreated(created);
       }
     }
 
@@ -428,10 +707,10 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 lotSize: resolveLot(item.sym, entry),
               },
               Boolean(options?.manual),
-              shouldThrottleLiveTg(),
+              shouldThrottleLiveTg,
               anchor?.timeIso
             );
-            if (created) newAlerts.push(created);
+            trackCreated(created);
           }
         }
         for (const item of sw.radar.open) {
@@ -461,12 +740,13 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 target1: Math.round(entry * 0.985 * 100) / 100,
                 target2: Math.round(entry * 0.975 * 100) / 100,
                 lotSize: resolveLot(item.sym, entry),
+                isExitAlert: true,
               },
               Boolean(options?.manual),
-              shouldThrottleLiveTg(),
+              shouldThrottleLiveTg,
               anchor?.timeIso
             );
-            if (created) newAlerts.push(created);
+            trackCreated(created);
           } else if (item.stop && q.ltp <= item.stop) {
             const anchor = await getAnchor(item.sym);
             const entry = anchor?.price ?? q.ltp;
@@ -491,12 +771,13 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 target1: Math.round(entry * 0.985 * 100) / 100,
                 target2: Math.round(entry * 0.975 * 100) / 100,
                 lotSize: resolveLot(item.sym, entry),
+                isExitAlert: true,
               },
               Boolean(options?.manual),
-              shouldThrottleLiveTg(),
+              shouldThrottleLiveTg,
               anchor?.timeIso
             );
-            if (created) newAlerts.push(created);
+            trackCreated(created);
           }
         }
       } catch {
@@ -560,10 +841,10 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 lotSize: resolveLot(idxSym, entry),
               },
               Boolean(options?.manual),
-              shouldThrottleLiveTg(),
+              shouldThrottleLiveTg,
               anchor?.timeIso
             );
-            if (created) newAlerts.push(created);
+            trackCreated(created);
           } else if (
             // Bearish Call Writing Surge or sharp downward PCR drop / Put Unwinding
             (pcr <= 0.74 && netPutWriting < 0) ||
@@ -599,10 +880,10 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 lotSize: resolveLot(idxSym, entry),
               },
               Boolean(options?.manual),
-              shouldThrottleLiveTg(),
+              shouldThrottleLiveTg,
               anchor?.timeIso
             );
-            if (created) newAlerts.push(created);
+            trackCreated(created);
           }
         } catch {
           // Ignore when Upstox token unavailable or outside contract window
@@ -655,10 +936,10 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
               lotSize: resolveLot(sig.sym, entry),
             },
             Boolean(options?.manual),
-            shouldThrottleLiveTg(),
+            shouldThrottleLiveTg,
             anchor?.timeIso
           );
-          if (created) newAlerts.push(created);
+          trackCreated(created);
         }
       } catch {
         // Tolerate intraday bar load failure
@@ -726,26 +1007,52 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
               delta,
             },
             Boolean(options?.manual),
-            shouldThrottleLiveTg(),
+            shouldThrottleLiveTg,
             anchor?.timeIso
           );
-          if (created) newAlerts.push(created);
+          trackCreated(created);
         }
       } catch {
         // Tolerate transient option scanner errors
       }
     }
 
-    // If excess signals fired during a live burst scan, deliver one consolidated Telegram summary
-    if (!marketClosedManual && newAlerts.length > 6 && config.telegramEnabled && getTelegramCreds().configured) {
-      const remainder = newAlerts.slice(6);
-      const summaryLines = remainder.map((a) => {
+    // Deliver ALL burst-throttled new signals via chunked Telegram summaries (no silent truncation)
+    if (!marketClosedManual && throttledNewAlerts.length > 0 && config.telegramEnabled && getTelegramCreds().configured) {
+      const chunks: TriggeredAlert[][] = [];
+      let currentChunk: TriggeredAlert[] = [];
+      let currentLen = 0;
+
+      for (const a of throttledNewAlerts) {
         const lbl = escapeHtml(a.contractLabel || a.sym);
-        return `• <b>${a.side} ${lbl}</b> @ ₹${a.ltp.toLocaleString('en-IN')}${a.stopLoss ? ` · SL ₹${a.stopLoss}` : ''}${a.target1 ? ` · T1 ₹${a.target1}` : ''}`;
-      });
-      await sendTelegramText(
-        [`<b>📡 +${remainder.length} Additional Scan Signals Logged</b>`, ...summaryLines.slice(0, 20)].join('\n')
-      );
+        const line = `• <b>${a.side} ${lbl}</b> @ ₹${a.ltp.toLocaleString('en-IN')}${a.stopLoss ? ` · SL ₹${a.stopLoss}` : ''}${a.target1 ? ` · T1 ₹${a.target1}` : ''}`;
+        if (currentChunk.length >= 18 || (currentChunk.length > 0 && currentLen + line.length + 1 > 3400)) {
+          chunks.push(currentChunk);
+          currentChunk = [];
+          currentLen = 0;
+        }
+        currentChunk.push(a);
+        currentLen += line.length + 1;
+      }
+      if (currentChunk.length > 0) chunks.push(currentChunk);
+
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        const header =
+          chunks.length > 1
+            ? `<b>📡 Additional Scan Signals (${i + 1}/${chunks.length} · ${chunk.length} items)</b>`
+            : `<b>📡 +${chunk.length} Additional Scan Signal${chunk.length === 1 ? '' : 's'}</b>`;
+        const lines = chunk.map((a) => {
+          const lbl = escapeHtml(a.contractLabel || a.sym);
+          return `• <b>${a.side} ${lbl}</b> @ ₹${a.ltp.toLocaleString('en-IN')}${a.stopLoss ? ` · SL ₹${a.stopLoss}` : ''}${a.target1 ? ` · T1 ₹${a.target1}` : ''}`;
+        });
+        const sent = await sendTelegramText([header, ...lines].join('\n'));
+        if (sent.ok) {
+          const sentIds = chunk.map((a) => a.id);
+          for (const a of chunk) a.telegramSent = true;
+          updateJournalTelegramSent(sentIds, true);
+        }
+      }
     }
   } finally {
     scanInProgress = false;
@@ -779,8 +1086,13 @@ export function startAlertScanner() {
       postMarketReport: config.postMarketReport,
       telegramEnabled: config.telegramEnabled,
     }),
-    sendTelegramText
+    sendTelegramText,
+    sendTelegramPhoto
   );
+
+  if (getTelegramCreds().token && !lastTelegramBotUsername) {
+    probeTelegramBot().catch(() => {});
+  }
 }
 
 export function getAlertsState(): AlertsStateResponse {
@@ -790,7 +1102,10 @@ export function getAlertsState(): AlertsStateResponse {
     telegram: {
       configured: creds.configured,
       hasToken: Boolean(creds.token),
-      hasChatId: Boolean(creds.chatId),
+      hasChatId: creds.primaryChatIds.length > 0,
+      primaryChatIdsCount: creds.primaryChatIds.length,
+      activeRecipientsCount: creds.targetChatIds.length,
+      recipients: creds.recipients,
       lastSentAt: lastTelegramSentAt,
       lastError: lastTelegramError,
     },
@@ -860,12 +1175,23 @@ export function clearAlertHistory() {
   clearAlertJournal();
 }
 
-export async function getPostMarketAudit(scope: 'today' | 'all' = 'today') {
-  return runPostMarketAnalysis(alerts, scope);
+export async function getPostMarketAudit(
+  scope: 'today' | 'all' = 'today',
+  deliveryFilter: 'sent' | 'all' = 'sent'
+) {
+  return runPostMarketAnalysis(alerts, scope, { deliveryFilter });
 }
 
-export async function triggerPostMarketTelegramReport() {
-  return sendPostMarketTelegramReport(alerts, sendTelegramText);
+export async function triggerPostMarketTelegramReport(deliveryFilter: 'sent' | 'all' = 'sent') {
+  return sendPostMarketTelegramReport(alerts, sendTelegramText, sendTelegramPhoto, { deliveryFilter });
+}
+
+export async function getPostMarketPreviewImage(
+  type: 'summary' | 'stock',
+  contractLabel?: string,
+  deliveryFilter: 'sent' | 'all' = 'sent'
+) {
+  return renderPostMarketPreviewPng(alerts, type, contractLabel, deliveryFilter);
 }
 
 export async function probeTelegramBot(): Promise<{
@@ -907,10 +1233,105 @@ export async function probeTelegramBot(): Promise<{
   }
 }
 
-export async function sendTestTelegramAlert(): Promise<{
+export async function discoverTelegramSubscribers(): Promise<{
+  ok: boolean;
+  botUsername: string | null;
+  chats: TelegramDiscoveredChat[];
+  message: string;
+}> {
+  const { token, primaryChatIds, recipients } = getTelegramCreds();
+  if (!token) {
+    return {
+      ok: false,
+      botUsername: null,
+      chats: [],
+      message: 'TELEGRAM_BOT_TOKEN is missing in Settings → Secrets.',
+    };
+  }
+  const probe = await probeTelegramBot();
+  try {
+    const res = await fetch(
+      `https://api.telegram.org/bot${encodeURIComponent(token)}/getUpdates?limit=60`,
+      { signal: AbortSignal.timeout(8000) }
+    );
+    const json: any = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.ok) {
+      const desc = String(json?.description || `Telegram HTTP ${res.status}`);
+      return {
+        ok: false,
+        botUsername: probe.botUsername,
+        chats: [],
+        message: desc.toLowerCase().includes('webhook')
+          ? 'Your bot currently has a webhook active, so auto-detect via getUpdates is unavailable. Paste numeric Chat IDs manually.'
+          : desc,
+      };
+    }
+
+    const updates: any[] = Array.isArray(json.result) ? json.result : [];
+    const seen = new Map<string, TelegramDiscoveredChat>();
+    const knownSet = new Set([
+      ...primaryChatIds.map((c) => c.toLowerCase()),
+      ...recipients.map((r) => r.chatId.toLowerCase()),
+    ]);
+
+    for (let i = updates.length - 1; i >= 0; i--) {
+      const u = updates[i];
+      const chat =
+        u?.message?.chat ||
+        u?.my_chat_member?.chat ||
+        u?.chat_member?.chat ||
+        u?.channel_post?.chat ||
+        u?.edited_message?.chat ||
+        u?.callback_query?.message?.chat;
+      if (!chat || chat.id == null) continue;
+      const chatId = String(chat.id);
+      if (seen.has(chatId)) continue;
+
+      const rawType = String(chat.type || 'private');
+      const type: TelegramDiscoveredChat['type'] =
+        rawType === 'group' || rawType === 'supergroup' || rawType === 'channel'
+          ? rawType
+          : 'private';
+
+      const fullName = [chat.first_name, chat.last_name].filter(Boolean).join(' ').trim();
+      const label =
+        String(chat.title || fullName || (chat.username ? `@${chat.username}` : chatId)).trim().slice(0, 60);
+
+      seen.set(chatId, {
+        chatId,
+        label,
+        username: chat.username ? `@${String(chat.username)}` : null,
+        type,
+        alreadyAdded: knownSet.has(chatId.toLowerCase()),
+      });
+    }
+
+    const chats = Array.from(seen.values());
+    return {
+      ok: true,
+      botUsername: probe.botUsername,
+      chats,
+      message:
+        chats.length > 0
+          ? `Found ${chats.length} Telegram chat${chats.length > 1 ? 's' : ''} that recently interacted with your bot.`
+          : `No recent chats found yet. Ask users to open ${probe.botUsername || 'your bot'} in Telegram and tap Start, then detect again.`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      botUsername: probe.botUsername,
+      chats: [],
+      message: err?.message || 'Could not query Telegram updates.',
+    };
+  }
+}
+
+export async function sendTestTelegramAlert(targetChatId?: string): Promise<{
   ok: boolean;
   botUsername: string | null;
   botName: string | null;
+  deliveredCount?: number;
+  totalTargets?: number;
   error?: string;
 }> {
   const probe = await probeTelegramBot();
@@ -922,13 +1343,101 @@ export async function sendTestTelegramAlert(): Promise<{
     `Your Telegram Bot${probe.botUsername ? ` (${escapeHtml(probe.botUsername)})` : ''} is live and ready to deliver real-time <b>BUY</b>, <b>SELL</b> &amp; <b>Option CE/PE</b> alerts.`,
     `Active Broker: <b>${escapeHtml(brokerName)}</b> · Surge Threshold: ±${config.thresholdPct}% · ${istTimeLabel(now)}`,
   ].join('\n');
-  const sent = await sendTelegramText(msg);
+  const sent = await sendTelegramText(msg, targetChatId ? { targetChatId } : undefined);
   return {
     ok: sent.ok,
     botUsername: probe.botUsername,
     botName: probe.botName,
+    deliveredCount: sent.deliveredCount,
+    totalTargets: sent.totalTargets,
     error: sent.error,
   };
+}
+
+export async function verifyTelegramChatTarget(rawInput: string): Promise<
+  | {
+      ok: true;
+      chatId: string;
+      suggestedLabel?: string;
+      type?: 'private' | 'group' | 'supergroup' | 'channel';
+    }
+  | { ok: false; error: string }
+> {
+  const normalized = normalizeTelegramChatId(rawInput);
+  if (!normalized) {
+    return {
+      ok: false,
+      error:
+        'Enter a valid numeric Chat ID (e.g. 987654321 or -1001234567890) or a public @channelname. Phone numbers with + or spaces are not Telegram Chat IDs.',
+    };
+  }
+
+  const { token } = getTelegramCreds();
+  if (!token) {
+    return { ok: true, chatId: normalized };
+  }
+
+  if (!lastTelegramBotUsername) {
+    await probeTelegramBot().catch(() => {});
+  }
+  const botRef = lastTelegramBotUsername || 'your bot';
+  const botHandle = botRef.replace(/^@/, '');
+
+  try {
+    const res = await fetch(
+      `https://api.telegram.org/bot${encodeURIComponent(token)}/getChat?chat_id=${encodeURIComponent(normalized)}`,
+      { signal: AbortSignal.timeout(7000) }
+    );
+    const json: any = await res.json().catch(() => ({}));
+    if (res.ok && json?.ok && json.result) {
+      const chat = json.result;
+      const rawType = String(chat.type || 'private');
+      const type: 'private' | 'group' | 'supergroup' | 'channel' =
+        rawType === 'group' || rawType === 'supergroup' || rawType === 'channel'
+          ? rawType
+          : 'private';
+      const fullName = [chat.first_name, chat.last_name].filter(Boolean).join(' ').trim();
+      const suggestedLabel =
+        String(chat.title || fullName || (chat.username ? `@${chat.username}` : '')).trim().slice(0, 60) || undefined;
+      return {
+        ok: true,
+        chatId: String(chat.id ?? normalized),
+        suggestedLabel,
+        type,
+      };
+    }
+
+    const rawErr = String(json?.description || `Telegram HTTP ${res.status}`);
+    const lower = rawErr.toLowerCase();
+    if (lower.includes('chat not found') || res.status === 400) {
+      if (normalized.startsWith('@')) {
+        return {
+          ok: false,
+          error: `Telegram couldn't reach "${normalized}" — bots can only send by @username to public Channels, NOT personal @usernames. Ask the user to open https://t.me/${botHandle} and tap Start, then click "Detect Users Who Messaged Bot".`,
+        };
+      }
+      if (/^\d{10}$/.test(normalized)) {
+        return {
+          ok: false,
+          error: `Chat not found for "${normalized}". Make sure this is their Telegram Chat ID (not a 10-digit mobile number), and ask them to open https://t.me/${botHandle} and tap Start first.`,
+        };
+      }
+      if (normalized.startsWith('-')) {
+        return {
+          ok: false,
+          error: `Group/Channel "${normalized}" not found — add ${botRef} to the group/channel first (promote to Admin for channels) and verify the -100 prefix.`,
+        };
+      }
+      return {
+        ok: false,
+        error: `Chat not found for "${normalized}" — Telegram requires the user to open https://t.me/${botHandle} and tap Start before the bot can message them.`,
+      };
+    }
+    return { ok: true, chatId: normalized };
+  } catch {
+    // Allow adding on transient network timeout so user isn't blocked offline
+    return { ok: true, chatId: normalized };
+  }
 }
 
 export async function triggerMorningTokenCheck(notifyTelegram = true) {

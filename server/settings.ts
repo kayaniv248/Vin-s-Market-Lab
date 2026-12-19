@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -7,6 +8,7 @@ import type {
   BrokerCatalogItem,
   BrokerEnvStatus,
   BrokerId,
+  TelegramRecipient,
 } from '../src/types/market.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -121,6 +123,7 @@ export const BROKER_DEFINITIONS: Record<BrokerId, BrokerDefinition> = {
 export interface PersistedSettings {
   broker: AppSettingsConfig;
   alerts?: Partial<AlertScannerConfig>;
+  telegramRecipients?: TelegramRecipient[];
 }
 
 const DEFAULT_SETTINGS: PersistedSettings = {
@@ -170,6 +173,24 @@ function loadSettingsOnce() {
       if (raw.alerts && typeof raw.alerts === 'object') {
         currentSettings.alerts = raw.alerts;
       }
+      if (Array.isArray(raw.telegramRecipients)) {
+        currentSettings.telegramRecipients = raw.telegramRecipients
+          .filter((r: any) => r && typeof r.chatId === 'string' && r.chatId.trim())
+          .slice(0, 100)
+          .map((r: any) => ({
+            id: typeof r.id === 'string' && r.id ? r.id : crypto.randomUUID(),
+            chatId: String(r.chatId).trim(),
+            label: String(r.label || r.chatId).trim().slice(0, 60),
+            type:
+              r.type === 'group' || r.type === 'supergroup' || r.type === 'channel'
+                ? r.type
+                : 'private',
+            active: typeof r.active === 'boolean' ? r.active : true,
+            addedAt: typeof r.addedAt === 'string' ? r.addedAt : new Date().toISOString(),
+            lastSentAt: typeof r.lastSentAt === 'string' ? r.lastSentAt : null,
+            lastError: typeof r.lastError === 'string' ? r.lastError : null,
+          }));
+      }
     }
   } catch {
     // Use defaults if file cannot be read
@@ -215,6 +236,119 @@ export function getPersistedAlertOverrides(): Partial<AlertScannerConfig> | unde
 export function savePersistedAlertConfig(cfg: AlertScannerConfig) {
   loadSettingsOnce();
   currentSettings.alerts = { ...cfg };
+  saveSettings();
+}
+
+export function normalizeTelegramChatId(raw: string): string | null {
+  const s = String(raw || '').trim();
+  if (/^-?\d{4,20}$/.test(s)) return s;
+  if (/^@[a-zA-Z0-9_]{4,32}$/.test(s)) return s;
+  return null;
+}
+
+export function getTelegramRecipients(): TelegramRecipient[] {
+  loadSettingsOnce();
+  return (currentSettings.telegramRecipients || []).map((r) => ({ ...r }));
+}
+
+export function addTelegramRecipient(
+  input: { chatId: string; label?: string; type?: TelegramRecipient['type'] },
+  primaryChatIds: string[] = []
+): { ok: true; recipient: TelegramRecipient } | { ok: false; error: string } {
+  loadSettingsOnce();
+  const chatId = normalizeTelegramChatId(input.chatId);
+  if (!chatId) {
+    return {
+      ok: false,
+      error: 'Enter a valid numeric Telegram Chat ID (e.g. 987654321 or -1001234567890) or @channelusername.',
+    };
+  }
+  const existing = currentSettings.telegramRecipients || [];
+  if (primaryChatIds.some((p) => p.toLowerCase() === chatId.toLowerCase())) {
+    return { ok: false, error: 'This Chat ID is already active via your primary TELEGRAM_CHAT_ID secret.' };
+  }
+  if (existing.some((r) => r.chatId.toLowerCase() === chatId.toLowerCase())) {
+    return { ok: false, error: 'This Telegram Chat ID is already in your broadcast list.' };
+  }
+  if (existing.length >= 100) {
+    return { ok: false, error: 'Maximum 100 additional Telegram recipients supported.' };
+  }
+
+  const label = String(input.label || '').trim().slice(0, 60) || `Recipient ${existing.length + 1}`;
+  const type: TelegramRecipient['type'] =
+    input.type === 'group' || input.type === 'supergroup' || input.type === 'channel'
+      ? input.type
+      : chatId.startsWith('-100')
+        ? 'supergroup'
+        : chatId.startsWith('-')
+          ? 'group'
+          : chatId.startsWith('@')
+            ? 'channel'
+            : 'private';
+
+  const recipient: TelegramRecipient = {
+    id: crypto.randomUUID(),
+    chatId,
+    label,
+    type,
+    active: true,
+    addedAt: new Date().toISOString(),
+    lastSentAt: null,
+    lastError: null,
+  };
+  currentSettings.telegramRecipients = [...existing, recipient];
+  saveSettings();
+  return { ok: true, recipient: { ...recipient } };
+}
+
+export function updateTelegramRecipient(
+  id: string,
+  patch: { active?: boolean; label?: string }
+): TelegramRecipient | null {
+  loadSettingsOnce();
+  const list = currentSettings.telegramRecipients || [];
+  const idx = list.findIndex((r) => r.id === id);
+  if (idx === -1) return null;
+  const item = { ...list[idx] };
+  if (typeof patch.active === 'boolean') {
+    item.active = patch.active;
+  }
+  if (typeof patch.label === 'string') {
+    const clean = patch.label.trim().slice(0, 60);
+    if (clean) item.label = clean;
+  }
+  const next = [...list];
+  next[idx] = item;
+  currentSettings.telegramRecipients = next;
+  saveSettings();
+  return { ...item };
+}
+
+export function deleteTelegramRecipient(id: string): boolean {
+  loadSettingsOnce();
+  const list = currentSettings.telegramRecipients || [];
+  const next = list.filter((r) => r.id !== id);
+  if (next.length === list.length) return false;
+  currentSettings.telegramRecipients = next;
+  saveSettings();
+  return true;
+}
+
+export function recordRecipientDeliveryStatus(chatId: string, ok: boolean, error?: string) {
+  loadSettingsOnce();
+  const list = currentSettings.telegramRecipients || [];
+  const idx = list.findIndex((r) => r.chatId.toLowerCase() === chatId.toLowerCase());
+  if (idx === -1) return;
+  const prev = list[idx];
+  const nowIso = new Date().toISOString();
+  const nextItem: TelegramRecipient = {
+    ...prev,
+    lastSentAt: ok ? nowIso : prev.lastSentAt || null,
+    lastError: ok ? null : String(error || 'Delivery failed').slice(0, 140),
+  };
+  const next = [...list];
+  next[idx] = nextItem;
+  currentSettings.telegramRecipients = next;
   saveSettings();
 }
 

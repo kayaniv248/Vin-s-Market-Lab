@@ -21,18 +21,25 @@ import { getAllBrokerRuntimeStatus, testBrokerConnection } from './server/broker
 import {
   BROKER_DEFINITIONS,
   VALID_BROKERS,
+  addTelegramRecipient,
   buildBrokerCatalog,
+  deleteTelegramRecipient,
   getAppSettings,
+  normalizeTelegramChatId,
   resolveEffectiveBroker,
   updateAppSettings,
+  updateTelegramRecipient,
 } from './server/settings.ts';
 import { YAHOO_INDICES } from './server/universe.ts';
 import {
   addCustomAlertRule,
   clearAlertHistory,
   deleteCustomAlertRule,
+  discoverTelegramSubscribers,
   getAlertsState,
   getPostMarketAudit,
+  getPostMarketPreviewImage,
+  getPrimaryEnvChatIds,
   getTelegramBotUsername,
   probeTelegramBot,
   runAlertScan,
@@ -43,6 +50,7 @@ import {
   triggerPostMarketTelegramReport,
   triggerPreMarketBattlePlanTelegram,
   updateAlertConfig,
+  verifyTelegramChatTarget,
 } from './server/alerts.ts';
 import { verifyUpstoxTokenHealth } from './server/morningBrief.ts';
 import { getOptionChain, searchOptionUnderlyings } from './server/options.ts';
@@ -278,6 +286,11 @@ async function startServer() {
 
   app.post('/api/settings/telegram/test', async (req, res) => {
     const mode = req.body?.mode === 'probe' ? 'probe' : 'send';
+    const rawChatId = req.body?.chatId !== undefined ? String(req.body.chatId).trim() : '';
+    const targetChatId = rawChatId ? normalizeTelegramChatId(rawChatId) : undefined;
+    if (rawChatId && !targetChatId) {
+      return res.status(400).json({ error: 'Invalid Telegram Chat ID.' });
+    }
     const checkedAt = new Date().toISOString();
     try {
       if (mode === 'probe') {
@@ -295,13 +308,21 @@ async function startServer() {
         return res.status(probe.ok ? 200 : 400).json({ result, state: buildSettingsState(), alertsState: getAlertsState() });
       }
 
-      const sent = await sendTestTelegramAlert();
+      const sent = await sendTestTelegramAlert(targetChatId || undefined);
+      const countText =
+        sent.totalTargets && sent.totalTargets > 1
+          ? ` to ${sent.deliveredCount}/${sent.totalTargets} recipients`
+          : targetChatId
+            ? ` to chat ${targetChatId}`
+            : ' to your Telegram chat';
       const result: TelegramTestResult = {
         ok: sent.ok,
         botUsername: sent.botUsername,
         botName: sent.botName,
+        deliveredCount: sent.deliveredCount,
+        totalTargets: sent.totalTargets,
         message: sent.ok
-          ? `Test message delivered${sent.botUsername ? ` via ${sent.botUsername}` : ''} to your Telegram chat.`
+          ? `Test message delivered${sent.botUsername ? ` via ${sent.botUsername}` : ''}${countText}.`
           : sent.error || 'Telegram test message failed.',
         checkedAt,
       };
@@ -309,6 +330,83 @@ async function startServer() {
       return res.status(sent.ok ? 200 : 400).json({ result, state: buildSettingsState(), alertsState: getAlertsState() });
     } catch (err: any) {
       res.status(502).json({ error: err?.message || 'Telegram verification failed' });
+    }
+  });
+
+  app.post('/api/settings/telegram/recipients', async (req, res) => {
+    const body = req.body || {};
+    const verified = await verifyTelegramChatTarget(String(body.chatId || ''));
+    if (!verified.ok) {
+      return res.status(400).json({ error: verified.error });
+    }
+    const rawLabel = typeof body.label === 'string' ? body.label.trim() : '';
+    const requestedType =
+      body.type === 'group' || body.type === 'supergroup' || body.type === 'channel' || body.type === 'private'
+        ? body.type
+        : undefined;
+    const added = addTelegramRecipient(
+      {
+        chatId: verified.chatId,
+        label: rawLabel || verified.suggestedLabel,
+        type: verified.type || requestedType,
+      },
+      getPrimaryEnvChatIds()
+    );
+    if (!added.ok) {
+      return res.status(400).json({ error: added.error });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json({
+      ok: true,
+      recipient: added.recipient,
+      state: buildSettingsState(),
+      alertsState: getAlertsState(),
+    });
+  });
+
+  app.patch('/api/settings/telegram/recipients/:id', (req, res) => {
+    const id = String(req.params.id || '').slice(0, 64);
+    const body = req.body || {};
+    const updated = updateTelegramRecipient(id, {
+      active: typeof body.active === 'boolean' ? body.active : undefined,
+      label: typeof body.label === 'string' ? body.label : undefined,
+    });
+    if (!updated) {
+      return res.status(404).json({ error: 'Telegram recipient not found' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      recipient: updated,
+      state: buildSettingsState(),
+      alertsState: getAlertsState(),
+    });
+  });
+
+  app.delete('/api/settings/telegram/recipients/:id', (req, res) => {
+    const id = String(req.params.id || '').slice(0, 64);
+    const removed = deleteTelegramRecipient(id);
+    if (!removed) {
+      return res.status(404).json({ error: 'Telegram recipient not found' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      state: buildSettingsState(),
+      alertsState: getAlertsState(),
+    });
+  });
+
+  app.post('/api/settings/telegram/discover', async (_req, res) => {
+    try {
+      const discovery = await discoverTelegramSubscribers();
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(discovery.ok ? 200 : 400).json({
+        ...discovery,
+        state: buildSettingsState(),
+      });
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to detect Telegram subscribers' });
     }
   });
 
@@ -567,8 +665,9 @@ async function startServer() {
   // Post-Market 1-Lot Re-Analysis of Sent Alerts / Notifications
   app.get('/api/postmarket/analysis', async (req, res) => {
     const scope = req.query.scope === 'all' ? 'all' : 'today';
+    const delivery = req.query.delivery === 'all' ? 'all' : 'sent';
     try {
-      const data = await getPostMarketAudit(scope);
+      const data = await getPostMarketAudit(scope, delivery);
       res.setHeader('Cache-Control', 'no-store');
       res.json(data);
     } catch (err: any) {
@@ -576,9 +675,27 @@ async function startServer() {
     }
   });
 
-  app.post('/api/postmarket/send-telegram', async (_req, res) => {
+  app.get('/api/postmarket/image', async (req, res) => {
+    const type = req.query.type === 'stock' ? 'stock' : 'summary';
+    const label = typeof req.query.label === 'string' ? req.query.label.slice(0, 40) : undefined;
+    const delivery = req.query.delivery === 'all' ? 'all' : 'sent';
     try {
-      const result = await triggerPostMarketTelegramReport();
+      const png = await getPostMarketPreviewImage(type, label, delivery);
+      if (!png) {
+        return res.status(404).json({ error: 'No logged post-market trades available to render yet.' });
+      }
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(png);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to render post-market PNG image' });
+    }
+  });
+
+  app.post('/api/postmarket/send-telegram', async (req, res) => {
+    const delivery = req.body?.delivery === 'all' ? 'all' : 'sent';
+    try {
+      const result = await triggerPostMarketTelegramReport(delivery);
       res.status(result.ok ? 200 : 400).json(result);
     } catch (err: any) {
       res.status(502).json({ error: err?.message || 'Failed to send Post-Market report' });

@@ -8,10 +8,15 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  Link2,
+  Plus,
   RefreshCw,
+  Search,
   Send,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
+  Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -20,6 +25,8 @@ import type {
   BrokerId,
   BrokerTestResult,
   SettingsStateResponse,
+  TelegramDiscoveredChat,
+  TelegramRecipient,
   TelegramTestResult,
 } from '../types/market';
 import { fmtAgo, fmtInr, safeHref } from '../utils/format';
@@ -96,6 +103,16 @@ export function SettingsView({
   );
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Multi-user Telegram recipients & discovery
+  const [newChatId, setNewChatId] = useState('');
+  const [newLabel, setNewLabel] = useState('');
+  const [addingRecipient, setAddingRecipient] = useState(false);
+  const [recipientFormMsg, setRecipientFormMsg] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [discoveringTg, setDiscoveringTg] = useState(false);
+  const [discoveredChats, setDiscoveredChats] = useState<TelegramDiscoveredChat[]>([]);
+  const [discoverMsg, setDiscoverMsg] = useState<string | null>(null);
+  const [testingRecipientId, setTestingRecipientId] = useState<string | null>(null);
 
   // Client workspace & risk calculator preferences
   const [clientPrefs, setClientPrefs] = useState<ClientAppPrefs>(() => getClientPrefs());
@@ -214,15 +231,16 @@ export function SettingsView({
     }
   };
 
-  const handleTelegramAction = async (mode: 'probe' | 'send') => {
+  const handleTelegramAction = async (mode: 'probe' | 'send', chatId?: string, recipientId?: string) => {
     if (mode === 'probe') setProbingTg(true);
+    else if (recipientId) setTestingRecipientId(recipientId);
     else setTestingTg(true);
     setTgResult(null);
     try {
       const res = await fetch('/api/settings/telegram/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode }),
+        body: JSON.stringify(chatId ? { mode, chatId } : { mode }),
       });
       const json = await res.json();
       if (json.result) setTgResult(json.result);
@@ -239,6 +257,105 @@ export function SettingsView({
     } finally {
       setProbingTg(false);
       setTestingTg(false);
+      setTestingRecipientId(null);
+    }
+  };
+
+  const handleAddRecipient = async (
+    e?: React.FormEvent,
+    preset?: { chatId: string; label: string; type?: TelegramDiscoveredChat['type'] }
+  ) => {
+    if (e) e.preventDefault();
+    setRecipientFormMsg(null);
+    const chatId = (preset ? preset.chatId : newChatId).trim();
+    const label = (preset ? preset.label : newLabel).trim();
+    if (!chatId) {
+      setRecipientFormMsg({ tone: 'err', text: 'Enter a numeric Chat ID (e.g. 987654321 or -1001234567890).' });
+      return;
+    }
+    setAddingRecipient(true);
+    try {
+      const res = await fetch('/api/settings/telegram/recipients', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chatId, label, type: preset?.type }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setRecipientFormMsg({ tone: 'err', text: json?.error || 'Could not add recipient.' });
+        return;
+      }
+      if (json.state) setData(json.state);
+      if (json.alertsState) onAlertsStateChange(json.alertsState);
+      if (!preset) {
+        setNewChatId('');
+        setNewLabel('');
+      } else {
+        setDiscoveredChats((prev) =>
+          prev.map((c) => (c.chatId === chatId ? { ...c, alreadyAdded: true } : c))
+        );
+      }
+      setRecipientFormMsg({
+        tone: 'ok',
+        text: `Added ${json.recipient?.label || chatId} (${chatId}) to live broadcast list.`,
+      });
+    } catch (err: any) {
+      setRecipientFormMsg({ tone: 'err', text: err?.message || 'Could not add recipient.' });
+    } finally {
+      setAddingRecipient(false);
+    }
+  };
+
+  const handleToggleRecipient = async (r: TelegramRecipient) => {
+    setRecipientFormMsg(null);
+    try {
+      const res = await fetch(`/api/settings/telegram/recipients/${encodeURIComponent(r.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: !r.active }),
+      });
+      const json = await res.json();
+      if (res.ok) {
+        if (json.state) setData(json.state);
+        if (json.alertsState) onAlertsStateChange(json.alertsState);
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  };
+
+  const handleDeleteRecipient = async (r: TelegramRecipient) => {
+    setRecipientFormMsg(null);
+    try {
+      const res = await fetch(`/api/settings/telegram/recipients/${encodeURIComponent(r.id)}`, {
+        method: 'DELETE',
+      });
+      const json = await res.json();
+      if (res.ok) {
+        if (json.state) setData(json.state);
+        if (json.alertsState) onAlertsStateChange(json.alertsState);
+        setDiscoveredChats((prev) =>
+          prev.map((c) => (c.chatId === r.chatId ? { ...c, alreadyAdded: false } : c))
+        );
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  };
+
+  const handleDiscoverSubscribers = async () => {
+    setDiscoveringTg(true);
+    setDiscoverMsg(null);
+    try {
+      const res = await fetch('/api/settings/telegram/discover', { method: 'POST' });
+      const json = await res.json();
+      if (json.state) setData(json.state);
+      setDiscoveredChats(Array.isArray(json.chats) ? json.chats : []);
+      setDiscoverMsg(json.message || 'Checked Telegram bot updates.');
+    } catch (err: any) {
+      setDiscoverMsg(err?.message || 'Could not detect bot subscribers.');
+    } finally {
+      setDiscoveringTg(false);
     }
   };
 
@@ -408,7 +525,11 @@ export function SettingsView({
             <span>
               Telegram{' '}
               <strong className={data.telegram.configured ? (data.telegram.enabled ? 'text-[#1b8a4b]' : 'text-[#525b6e]') : 'text-[#d97706]'}>
-                {data.telegram.configured ? (data.telegram.enabled ? 'Active' : 'Muted') : 'Secrets Needed'}
+                {data.telegram.configured
+                  ? data.telegram.enabled
+                    ? `Active (${data.telegram.activeRecipientsCount} ${data.telegram.activeRecipientsCount === 1 ? 'chat' : 'chats'})`
+                    : 'Muted'
+                  : 'Secrets Needed'}
               </strong>
             </span>
             <span aria-hidden="true">·</span>
@@ -719,10 +840,10 @@ export function SettingsView({
         </div>
       )}
 
-      {/* TAB 2: TELEGRAM BOT */}
+      {/* TAB 2: TELEGRAM BOT & MULTI-USER BROADCAST */}
       {section === 'telegram' && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-          {/* Left 6 Columns: Credentials & Master Toggle */}
+          {/* Left 6 Columns: Bot Connection, Invite Link & Master Toggle */}
           <div className="rounded-lg border border-[#d9dee6] bg-white p-4 lg:col-span-6">
             <div className="flex items-baseline justify-between gap-2 border-b border-[#eef1f5] pb-2.5">
               <h2 className="font-display text-xl font-bold text-[#141a26]">Telegram Bot Connection</h2>
@@ -731,26 +852,35 @@ export function SettingsView({
                   data.telegram.configured ? 'text-[#1b8a4b]' : 'text-[#d97706]'
                 }`}
               >
-                {data.telegram.configured ? 'Connected' : 'Secrets Missing'}
+                {data.telegram.configured
+                  ? `Connected · ${data.telegram.activeRecipientsCount} ${data.telegram.activeRecipientsCount === 1 ? 'chat' : 'chats'}`
+                  : 'Secrets Missing'}
               </span>
             </div>
 
             <p className="mt-2.5 text-xs leading-relaxed text-[#525b6e]">
-              Configure your <strong className="text-[#141a26]">@BotFather</strong> token and chat ID in AI Studio{' '}
-              <strong className="text-[#141a26]">Settings → Secrets</strong> so trade alerts and daily briefs arrive directly on your phone.
+              Keep your <strong className="text-[#141a26]">@BotFather</strong> token in AI Studio{' '}
+              <strong className="text-[#141a26]">Settings → Secrets</strong>. You can broadcast to multiple users, groups, or channels using the{' '}
+              <strong className="text-[#141a26]">Recipients Manager</strong> below or comma-separated IDs in <code className="font-mono">TELEGRAM_CHAT_ID</code>.
             </p>
 
             <div className="mt-3 divide-y divide-[#eef1f5] border-t border-b border-[#eef1f5]">
               {[
                 {
                   envKey: 'TELEGRAM_BOT_TOKEN',
-                  label: 'Bot API token from @BotFather',
+                  label: 'Bot API token from @BotFather (Server Secret)',
                   present: data.telegram.hasToken,
+                  statusText: data.telegram.hasToken ? 'Saved' : 'Missing',
                 },
                 {
                   envKey: 'TELEGRAM_CHAT_ID',
-                  label: 'Numeric Telegram Chat or Channel ID',
+                  label: 'Primary Chat ID(s) — supports multiple comma-separated IDs',
                   present: data.telegram.hasChatId,
+                  statusText: data.telegram.hasChatId
+                    ? `Saved (${data.telegram.primaryChatIdsCount})`
+                    : data.telegram.activeRecipientsCount > 0
+                      ? 'Optional'
+                      : 'Missing',
                 },
               ].map((row) => (
                 <div key={row.envKey} className="flex items-center justify-between gap-2 py-2.5">
@@ -761,10 +891,14 @@ export function SettingsView({
                   <div className="flex shrink-0 items-center gap-2">
                     <span
                       className={`font-mono text-[11px] font-bold ${
-                        row.present ? 'text-[#1b8a4b]' : 'text-[#c93348]'
+                        row.present
+                          ? 'text-[#1b8a4b]'
+                          : data.telegram.activeRecipientsCount > 0 && row.envKey === 'TELEGRAM_CHAT_ID'
+                            ? 'text-[#6b7385]'
+                            : 'text-[#c93348]'
                       }`}
                     >
-                      {row.present ? 'Saved' : 'Missing'}
+                      {row.statusText}
                     </span>
                     <button
                       type="button"
@@ -782,6 +916,51 @@ export function SettingsView({
                 </div>
               ))}
 
+              {/* Shareable Bot Invite Link */}
+              <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#141a26]">
+                    <Link2 className="h-3.5 w-3.5 text-[#2563eb]" />
+                    Shareable Bot Invite Link
+                  </div>
+                  {data.telegram.botUsername ? (
+                    <a
+                      href={`https://t.me/${data.telegram.botUsername.replace(/^@/, '')}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="mt-0.5 inline-block max-w-full truncate font-mono text-[11px] text-[#2563eb] underline-offset-2 hover:underline"
+                    >
+                      https://t.me/{data.telegram.botUsername.replace(/^@/, '')}
+                    </a>
+                  ) : (
+                    <p className="mt-0.5 text-[11px] text-[#6b7385]">
+                      Tap Verify Bot Token to load your shareable link
+                    </p>
+                  )}
+                </div>
+                {data.telegram.botUsername && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCopyEnvKey(`https://t.me/${data.telegram.botUsername!.replace(/^@/, '')}`)
+                    }
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#141a26] hover:border-[#141a26] whitespace-nowrap shrink-0"
+                  >
+                    {copiedKey === `https://t.me/${data.telegram.botUsername.replace(/^@/, '')}` ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[#1b8a4b]" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        Copy Link
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
               <div className="flex items-center justify-between gap-3 py-3">
                 <div className="min-w-0 flex-1">
                   <div className="text-xs font-bold text-[#141a26]">Master Telegram Delivery</div>
@@ -789,7 +968,7 @@ export function SettingsView({
                     {data.telegram.botUsername ? `Bot ${data.telegram.botUsername} · ` : ''}
                     {data.telegram.lastSentAt
                       ? `Last sent ${fmtAgo(data.telegram.lastSentAt)}`
-                      : 'Mute temporarily without removing server secrets'}
+                      : 'Mute temporarily without removing recipients'}
                   </p>
                 </div>
                 <button
@@ -816,7 +995,7 @@ export function SettingsView({
             <div className="border-b border-[#eef1f5] pb-2.5">
               <h2 className="font-display text-xl font-bold text-[#141a26]">Test &amp; Manual Push</h2>
               <p className="text-xs text-[#6b7385]">
-                Verify bot connectivity or push scheduled market reports on demand
+                Broadcast a test alert to all {data.telegram.activeRecipientsCount} active recipient{data.telegram.activeRecipientsCount === 1 ? '' : 's'} or push market reports
               </p>
             </div>
 
@@ -828,7 +1007,7 @@ export function SettingsView({
                 className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-md bg-[#141a26] px-4 py-2 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60"
               >
                 <Send className="h-3.5 w-3.5" />
-                {testingTg ? 'Sending…' : 'Send Test Message'}
+                {testingTg ? 'Broadcasting…' : 'Broadcast Test Message'}
               </button>
 
               <button
@@ -883,12 +1062,222 @@ export function SettingsView({
             )}
 
             <div className="mt-4 border-t border-[#eef1f5] pt-3">
-              <div className="text-xs font-bold text-[#141a26]">Quick Setup Guide</div>
+              <div className="text-xs font-bold text-[#141a26]">How Multi-User Sharing Works</div>
               <ol className="mt-1.5 list-decimal space-y-1 pl-4 text-[11.5px] leading-relaxed text-[#525b6e]">
-                <li>Message <strong className="text-[#141a26]">@BotFather</strong> in Telegram and run <code className="font-mono">/newbot</code> to get your token.</li>
-                <li>Send any message to your bot, or add the bot as Admin in your alert channel.</li>
-                <li>Save both keys above inside <strong className="text-[#141a26]">Settings → Secrets</strong> and tap <strong className="text-[#141a26]">Send Test Message</strong>.</li>
+                <li>Share your bot link (<strong className="text-[#141a26]">{data.telegram.botUsername || '@YourBot'}</strong>) so each user taps <strong className="text-[#141a26]">Start</strong>, or add your bot as Admin to a Telegram Group/Channel.</li>
+                <li>Click <strong className="text-[#141a26]">Detect Users Who Messaged Bot</strong> below to add them in one tap — or paste their Chat ID directly.</li>
+                <li>Every live trade signal, Opening Brief, and 4:00 PM Post-Market Scorecard broadcasts to all active recipients simultaneously.</li>
               </ol>
+            </div>
+          </div>
+
+          {/* Full Width Row: Multi-User Broadcast Recipients Manager */}
+          <div className="rounded-lg border border-[#d9dee6] bg-white p-4 lg:col-span-12">
+            <div className="flex flex-col gap-2.5 border-b border-[#eef1f5] pb-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="flex items-center gap-2 font-display text-xl font-bold text-[#141a26]">
+                  <Users className="h-4 w-4 text-[#1b8a4b]" />
+                  Multi-User Broadcast Recipients
+                </h2>
+                <p className="text-xs text-[#6b7385]">
+                  Broadcasting every alert &amp; 4:00 PM table to{' '}
+                  <strong className="font-mono text-[#141a26] tabular-nums">
+                    {data.telegram.activeRecipientsCount}
+                  </strong>{' '}
+                  active chat{data.telegram.activeRecipientsCount === 1 ? '' : 's'}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleDiscoverSubscribers}
+                disabled={discoveringTg || !data.telegram.hasToken}
+                className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-md border border-[#141a26] bg-white px-3.5 py-2 text-xs font-semibold text-[#141a26] hover:bg-[#141a26] hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Search className={`h-3.5 w-3.5 ${discoveringTg ? 'animate-spin' : ''}`} />
+                {discoveringTg ? 'Scanning Bot Updates…' : 'Detect Users Who Messaged Bot'}
+              </button>
+            </div>
+
+            {/* Discovered Telegram Chats (from getUpdates) */}
+            {(discoverMsg || discoveredChats.length > 0) && (
+              <div className="mt-3 border-b border-[#eef1f5] pb-3">
+                {discoverMsg && (
+                  <p className="text-xs font-medium text-[#525b6e]">{discoverMsg}</p>
+                )}
+                {discoveredChats.length > 0 && (
+                  <div className="mt-2 divide-y divide-[#eef1f5] border-t border-[#eef1f5]">
+                    {discoveredChats.map((c) => (
+                      <div
+                        key={c.chatId}
+                        className="flex flex-col gap-2 py-2 sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-x-2 text-xs">
+                            <span className="font-bold text-[#141a26]">{c.label}</span>
+                            {c.username && <span className="font-mono text-[#2563eb]">{c.username}</span>}
+                            <span className="uppercase text-[10px] font-semibold text-[#6b7385]">{c.type}</span>
+                          </div>
+                          <div className="font-mono text-[11px] text-[#6b7385] tabular-nums">Chat ID: {c.chatId}</div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={c.alreadyAdded || addingRecipient}
+                          onClick={() => handleAddRecipient(undefined, { chatId: c.chatId, label: c.label, type: c.type })}
+                          className={`inline-flex min-h-[36px] items-center justify-center gap-1 rounded-md px-3 text-xs font-semibold whitespace-nowrap shrink-0 ${
+                            c.alreadyAdded
+                              ? 'border border-[#b7e0c6] bg-[#e8f6ee] text-[#17603a]'
+                              : 'bg-[#141a26] text-white hover:bg-[#263042]'
+                          }`}
+                        >
+                          {c.alreadyAdded ? (
+                            <>
+                              <Check className="h-3.5 w-3.5" />
+                              Added
+                            </>
+                          ) : (
+                            <>
+                              <Plus className="h-3.5 w-3.5" />
+                              Add Recipient
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <p className="mt-3 text-[11px] leading-relaxed text-[#6b7385]">
+              <strong className="text-[#141a26]">Important:</strong> Every user must open{' '}
+              <strong className="text-[#141a26]">{data.telegram.botUsername || 'your bot'}</strong> and tap{' '}
+              <strong className="text-[#141a26]">Start</strong> once before their Chat ID works (phone numbers and personal @usernames are not supported).{' '}
+              <span className="text-[#17603a] font-medium">Tip: Add your bot as Admin in 1 Telegram Group or Channel to broadcast to unlimited members via a single invite link.</span>
+            </p>
+
+            {/* Add Recipient Manually Form */}
+            <form onSubmit={(e) => handleAddRecipient(e)} className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+              <input
+                type="text"
+                value={newLabel}
+                onChange={(e) => setNewLabel(e.target.value)}
+                placeholder="Name / Label (auto-filled if verified)"
+                maxLength={60}
+                className="min-h-[42px] rounded-md border border-[#d9dee6] bg-[#f8f9fb] px-3 text-xs text-[#141a26] focus:border-[#2563eb] focus:bg-white focus:outline-none sm:col-span-5"
+              />
+              <input
+                type="text"
+                value={newChatId}
+                onChange={(e) => setNewChatId(e.target.value)}
+                placeholder="Numeric Chat ID (e.g. 987654321 or -100...)"
+                className="min-h-[42px] rounded-md border border-[#d9dee6] bg-[#f8f9fb] px-3 font-mono text-xs text-[#141a26] focus:border-[#2563eb] focus:bg-white focus:outline-none sm:col-span-4"
+              />
+              <button
+                type="submit"
+                disabled={addingRecipient}
+                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-md bg-[#141a26] px-4 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60 sm:col-span-3"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {addingRecipient ? 'Verifying…' : 'Verify & Add'}
+              </button>
+            </form>
+
+            {recipientFormMsg && (
+              <p
+                className={`mt-2 text-xs font-semibold ${
+                  recipientFormMsg.tone === 'ok' ? 'text-[#1b8a4b]' : 'text-[#c93348]'
+                }`}
+              >
+                {recipientFormMsg.text}
+              </p>
+            )}
+
+            {/* Recipients List */}
+            <div className="mt-4 divide-y divide-[#eef1f5] border-t border-[#eef1f5]">
+              {data.telegram.hasChatId && (
+                <div className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-x-2 text-xs">
+                      <span className="font-bold text-[#141a26]">Primary Secret Recipient</span>
+                      <span className="text-[#8a93a6]" aria-hidden="true">·</span>
+                      <span className="font-mono text-[11px] font-semibold text-[#1b8a4b]">Always Active</span>
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#6b7385]">
+                      {data.telegram.primaryChatIdsCount} Chat ID{data.telegram.primaryChatIdsCount === 1 ? '' : 's'} loaded from{' '}
+                      <code className="font-mono text-[#141a26]">TELEGRAM_CHAT_ID</code> in Settings → Secrets
+                    </div>
+                  </div>
+                  <span className="font-mono text-[11px] font-semibold text-[#6b7385] whitespace-nowrap shrink-0">
+                    Managed in Secrets
+                  </span>
+                </div>
+              )}
+
+              {data.telegram.recipients.length === 0 && !data.telegram.hasChatId && (
+                <p className="py-5 text-center text-xs text-[#6b7385]">
+                  No recipients added yet. Add a user or group Chat ID above, or set TELEGRAM_CHAT_ID in Settings → Secrets.
+                </p>
+              )}
+
+              {data.telegram.recipients.map((r) => (
+                <div
+                  key={r.id}
+                  className="flex flex-col gap-2.5 py-3 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                      <span className="font-bold text-[#141a26]">{r.label}</span>
+                      <span className="text-[#8a93a6]" aria-hidden="true">·</span>
+                      <span className="font-mono text-[11px] text-[#525b6e] tabular-nums">{r.chatId}</span>
+                      <span className="text-[#8a93a6]" aria-hidden="true">·</span>
+                      <span className="uppercase text-[10px] font-semibold text-[#6b7385]">{r.type || 'private'}</span>
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#6b7385]">
+                      {r.lastError ? (
+                        <span className="text-[#c93348]">Last error: {r.lastError}</span>
+                      ) : r.lastSentAt ? (
+                        <span>Last delivered {fmtAgo(r.lastSentAt)}</span>
+                      ) : (
+                        <span>Ready for live alerts &amp; daily reports</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleToggleRecipient(r)}
+                      className={`min-h-[38px] rounded-md border px-3 text-xs font-semibold whitespace-nowrap ${
+                        r.active
+                          ? 'border-[#b7e0c6] bg-[#e8f6ee] text-[#17603a]'
+                          : 'border-[#d9dee6] bg-[#f8f9fb] text-[#6b7385]'
+                      }`}
+                    >
+                      {r.active ? 'Active' : 'Paused'}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={testingRecipientId === r.id}
+                      onClick={() => handleTelegramAction('send', r.chatId, r.id)}
+                      className="inline-flex min-h-[38px] items-center gap-1 rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60 whitespace-nowrap"
+                    >
+                      <Send className="h-3 w-3" />
+                      {testingRecipientId === r.id ? 'Pinging…' : 'Test'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteRecipient(r)}
+                      aria-label={`Remove ${r.label}`}
+                      className="inline-flex h-[38px] w-[38px] items-center justify-center rounded-md border border-[#d9dee6] bg-white text-[#6b7385] hover:border-[#f3c4cb] hover:text-[#c93348]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         </div>

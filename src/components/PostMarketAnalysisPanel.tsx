@@ -4,11 +4,13 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Clock,
+  Eye,
   MinusCircle,
   RefreshCw,
   RotateCcw,
   Search,
   Send,
+  X,
   XCircle,
 } from 'lucide-react';
 import type { PostMarketAnalysisResponse, PostMarketOutcome, PostMarketTradeAudit } from '../types/market';
@@ -60,6 +62,7 @@ export function PostMarketAnalysisPanel({
   scanning,
 }: PostMarketAnalysisPanelProps) {
   const [scope, setScope] = useState<'today' | 'all'>('today');
+  const [deliveryFilter, setDeliveryFilter] = useState<'sent' | 'all'>('sent');
   const [instFilter, setInstFilter] = useState<'ALL' | 'EQUITY' | 'INDEX_OPT' | 'STOCK_OPT'>('ALL');
   const [outcomeFilter, setOutcomeFilter] = useState<'ALL' | 'SUCCEEDED' | 'FAILED' | 'FLAT'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
@@ -68,12 +71,15 @@ export function PostMarketAnalysisPanel({
   const [error, setError] = useState<string | null>(null);
   const [sendingReport, setSendingReport] = useState(false);
   const [reportFeedback, setReportFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [showImagePreview, setShowImagePreview] = useState(false);
+  const [previewTarget, setPreviewTarget] = useState<'summary' | string>('summary');
+  const [previewNonce, setPreviewNonce] = useState(0);
 
-  const loadAnalysis = useCallback(async (targetScope: 'today' | 'all') => {
+  const loadAnalysis = useCallback(async (targetScope: 'today' | 'all', targetDelivery: 'sent' | 'all') => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/postmarket/analysis?scope=${targetScope}`);
+      const res = await fetch(`/api/postmarket/analysis?scope=${targetScope}&delivery=${targetDelivery}`);
       const json = await res.json();
       if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
       setData(json as PostMarketAnalysisResponse);
@@ -85,20 +91,28 @@ export function PostMarketAnalysisPanel({
   }, []);
 
   useEffect(() => {
-    loadAnalysis(scope);
-  }, [scope, loadAnalysis]);
+    loadAnalysis(scope, deliveryFilter);
+  }, [scope, deliveryFilter, loadAnalysis]);
 
   const handleSendTelegramReport = async () => {
     setSendingReport(true);
     setReportFeedback(null);
     try {
-      const res = await fetch('/api/postmarket/send-telegram', { method: 'POST' });
+      const res = await fetch('/api/postmarket/send-telegram', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delivery: deliveryFilter }),
+      });
       const json = await res.json();
       if (json.analysis) setData(json.analysis);
       if (res.ok && json.ok) {
+        const countLabel =
+          json.imagesSent && json.totalImages
+            ? `Sent 1 Summary + ${Math.max(0, json.imagesSent - 1)} individual stock images (${json.imagesSent}/${json.totalImages} delivered) to Telegram!`
+            : 'Complete Post-Market 1-Lot Summary & Stock Images delivered to your Telegram!';
         setReportFeedback({
           tone: 'ok',
-          text: 'Complete Post-Market 1-Lot tabular audit delivered to your Telegram!',
+          text: countLabel,
         });
       } else {
         setReportFeedback({ tone: 'err', text: json.error || 'Could not send Telegram report.' });
@@ -110,7 +124,7 @@ export function PostMarketAnalysisPanel({
 
   const handleScanAndAnalyze = async () => {
     await onScanNow();
-    await loadAnalysis(scope);
+    await loadAnalysis(scope, deliveryFilter);
   };
 
   const filteredTrades = useMemo(() => {
@@ -168,6 +182,19 @@ export function PostMarketAnalysisPanel({
     return out;
   }, [filteredTrades]);
 
+  const uniqueContracts = useMemo(() => {
+    if (!data) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const t of data.trades) {
+      if (!seen.has(t.contractLabel)) {
+        seen.add(t.contractLabel);
+        out.push(t.contractLabel);
+      }
+    }
+    return out;
+  }, [data]);
+
   const s = data?.summary;
 
   return (
@@ -200,7 +227,7 @@ export function PostMarketAnalysisPanel({
 
             <button
               type="button"
-              onClick={() => loadAnalysis(scope)}
+              onClick={() => loadAnalysis(scope, deliveryFilter)}
               disabled={loading}
               className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60 whitespace-nowrap"
             >
@@ -210,12 +237,29 @@ export function PostMarketAnalysisPanel({
 
             <button
               type="button"
+              onClick={() => {
+                setPreviewNonce((n) => n + 1);
+                setShowImagePreview((v) => !v);
+              }}
+              disabled={!s?.totalAlerts}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-50 whitespace-nowrap"
+            >
+              <Eye className="h-3.5 w-3.5" />
+              {showImagePreview ? 'Hide Image Preview' : 'Preview Images'}
+            </button>
+
+            <button
+              type="button"
               onClick={handleSendTelegramReport}
               disabled={sendingReport || !s?.totalAlerts}
               className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md bg-[#141a26] px-3.5 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-50 whitespace-nowrap"
             >
               <Send className="h-3.5 w-3.5" />
-              {sendingReport ? 'Sending…' : 'Send Full Table to Telegram'}
+              {sendingReport
+                ? 'Sending Images…'
+                : s?.uniqueInstruments
+                  ? `Send ${1 + s.uniqueInstruments} Images to Telegram`
+                  : 'Send Images to Telegram'}
             </button>
           </div>
         </div>
@@ -230,13 +274,77 @@ export function PostMarketAnalysisPanel({
           </p>
         )}
 
+        {showImagePreview && s && s.totalAlerts > 0 && (
+          <div className="mt-3 border-t border-[#eef1f5] pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewTarget('summary');
+                    setPreviewNonce((n) => n + 1);
+                  }}
+                  className={`min-h-[34px] rounded-md px-3 text-xs font-semibold ${
+                    previewTarget === 'summary'
+                      ? 'bg-[#141a26] text-white'
+                      : 'border border-[#d9dee6] bg-white text-[#141a26] hover:border-[#141a26]'
+                  }`}
+                >
+                  Image 1 · Summary Scorecard
+                </button>
+
+                <select
+                  aria-label="Preview individual stock image"
+                  value={previewTarget === 'summary' ? '' : previewTarget}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v) {
+                      setPreviewTarget(v);
+                      setPreviewNonce((n) => n + 1);
+                    }
+                  }}
+                  className="min-h-[34px] rounded-md border border-[#d9dee6] bg-white px-2.5 text-xs font-semibold text-[#141a26]"
+                >
+                  <option value="">Inspect Stock Image ({uniqueContracts.length})…</option>
+                  {uniqueContracts.map((label, idx) => (
+                    <option key={label} value={label}>
+                      Image {idx + 2} · {label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowImagePreview(false)}
+                aria-label="Close image preview"
+                className="inline-flex h-8 w-8 items-center justify-center rounded border border-[#d9dee6] text-[#6b7385] hover:text-[#141a26]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="overflow-x-auto rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-2">
+              <img
+                src={
+                  previewTarget === 'summary'
+                    ? `/api/postmarket/image?type=summary&delivery=${deliveryFilter}&v=${previewNonce}`
+                    : `/api/postmarket/image?type=stock&label=${encodeURIComponent(previewTarget)}&delivery=${deliveryFilter}&v=${previewNonce}`
+                }
+                alt={previewTarget === 'summary' ? 'Post-Market 1-Lot Summary PNG' : `${previewTarget} Post-Market Card PNG`}
+                className="mx-auto block h-auto max-w-full rounded"
+              />
+            </div>
+          </div>
+        )}
+
         {data && (
           <div className="mt-3 flex flex-col gap-2.5 border-t border-[#eef1f5] pt-3 lg:flex-row lg:items-center lg:justify-between">
             <div className="flex flex-wrap items-center gap-2">
               <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
                 {([
                   ['today', 'Today'],
-                  ['all', 'All Logged'],
+                  ['all', 'All Dates'],
                 ] as const).map(([val, label]) => (
                   <button
                     key={val}
@@ -244,6 +352,24 @@ export function PostMarketAnalysisPanel({
                     onClick={() => setScope(val)}
                     className={`min-h-[34px] rounded px-2.5 text-xs font-semibold whitespace-nowrap ${
                       scope === val ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
+                {([
+                  ['sent', 'Sent Only'],
+                  ['all', 'All Logged'],
+                ] as const).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setDeliveryFilter(val)}
+                    className={`min-h-[34px] rounded px-2.5 text-xs font-semibold whitespace-nowrap ${
+                      deliveryFilter === val ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
                     }`}
                   >
                     {label}
@@ -309,6 +435,21 @@ export function PostMarketAnalysisPanel({
             </div>
           </div>
         )}
+
+        {data && ((data.excludedUnsentCount || 0) > 0 || (data.excludedExitCount || 0) > 0) && (
+          <p className="mt-2.5 border-t border-[#eef1f5] pt-2 text-[11px] font-medium text-[#525b6e]">
+            {[
+              (data.excludedUnsentCount || 0) > 0
+                ? `${data.excludedUnsentCount} unsent/after-hours signal${data.excludedUnsentCount === 1 ? '' : 's'} hidden (switch to All Logged to preview)`
+                : null,
+              (data.excludedExitCount || 0) > 0
+                ? `${data.excludedExitCount} exit update${data.excludedExitCount === 1 ? '' : 's'} excluded from new recommendations`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </p>
+        )}
       </div>
 
       {error && (
@@ -329,19 +470,43 @@ export function PostMarketAnalysisPanel({
       {data && s && s.totalAlerts === 0 && (
         <div className="rounded-lg border border-[#d9dee6] bg-white p-8 text-center">
           <BarChart3 className="mx-auto h-7 w-7 text-[#8a93a6]" />
-          <h3 className="mt-2.5 text-sm font-bold text-[#141a26]">No Recommended Stocks or Options Logged Yet</h3>
+          <h3 className="mt-2.5 text-sm font-bold text-[#141a26]">
+            {deliveryFilter === 'sent' && (data.excludedUnsentCount || 0) > 0
+              ? 'No Telegram-Sent Signals for This Date'
+              : 'No Recommended Stocks or Options Logged Yet'}
+          </h3>
           <p className="mx-auto mt-1 max-w-md text-xs text-[#6b7385]">
-            Tap <strong>Scan &amp; Log Now</strong> to audit qualifying Stocks, 15m ORB, Index Options, and Stock Options with real intraday SL, T1 &amp; T2 hit times and sideways Re-Entry detection.
+            {deliveryFilter === 'sent' && (data.excludedUnsentCount || 0) > 0 ? (
+              <>
+                <strong>{data.excludedUnsentCount}</strong> unsent or after-hours scan signal
+                {data.excludedUnsentCount === 1 ? ' is' : 's are'} hidden so this report strictly matches what went to Telegram. Switch to <strong>All Logged</strong> to inspect them.
+              </>
+            ) : (
+              <>
+                Tap <strong>Scan &amp; Log Now</strong> to audit qualifying Stocks, 15m ORB, Index Options, and Stock Options with real intraday SL, T1 &amp; T2 hit times and sideways Re-Entry detection.
+              </>
+            )}
           </p>
-          <button
-            type="button"
-            onClick={handleScanAndAnalyze}
-            disabled={scanning}
-            className="mt-4 inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-[#141a26] px-4 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
-            {scanning ? 'Scanning Market…' : 'Scan Market Now & Log Signals'}
-          </button>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            {deliveryFilter === 'sent' && (data.excludedUnsentCount || 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => setDeliveryFilter('all')}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-4 text-xs font-semibold text-[#141a26] hover:border-[#141a26]"
+              >
+                Show All Logged ({data.excludedUnsentCount})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleScanAndAnalyze}
+              disabled={scanning}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-[#141a26] px-4 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
+              {scanning ? 'Scanning Market…' : 'Scan Market Now & Log Signals'}
+            </button>
+          </div>
         </div>
       )}
 

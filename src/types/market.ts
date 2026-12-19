@@ -422,6 +422,7 @@ export interface TriggeredAlert {
   source: BrokerId;
   time: string;
   telegramSent: boolean;
+  isExitAlert?: boolean;
   // Trade & 1-lot tracking metadata for Option Signals and Post-Market Analysis
   instrumentType?: AlertInstrumentType;
   contractLabel?: string;
@@ -460,12 +461,34 @@ export interface MorningBriefStatus {
   lastBriefDate: string | null;
 }
 
+export interface TelegramRecipient {
+  id: string;
+  chatId: string;
+  label: string;
+  type?: 'private' | 'group' | 'supergroup' | 'channel';
+  active: boolean;
+  addedAt: string;
+  lastSentAt?: string | null;
+  lastError?: string | null;
+}
+
+export interface TelegramDiscoveredChat {
+  chatId: string;
+  label: string;
+  username: string | null;
+  type: 'private' | 'group' | 'supergroup' | 'channel';
+  alreadyAdded: boolean;
+}
+
 export interface AlertsStateResponse {
   config: AlertScannerConfig;
   telegram: {
     configured: boolean;
     hasToken: boolean;
     hasChatId: boolean;
+    primaryChatIdsCount: number;
+    activeRecipientsCount: number;
+    recipients: TelegramRecipient[];
     lastSentAt: string | null;
     lastError: string | null;
   };
@@ -632,6 +655,9 @@ export interface PostMarketAnalysisResponse {
   stockAverages: PostMarketStockAverage[];
   trades: PostMarketTradeAudit[];
   lastReportSentAt: string | null;
+  deliveryFilter?: 'sent' | 'all';
+  excludedUnsentCount?: number;
+  excludedExitCount?: number;
 }
 
 export type OptionBuildup = 'Long Buildup' | 'Short Buildup' | 'Short Covering' | 'Long Unwinding' | 'Neutral';
@@ -902,6 +928,8 @@ export interface TelegramTestResult {
   ok: boolean;
   botUsername: string | null;
   botName: string | null;
+  deliveredCount?: number;
+  totalTargets?: number;
   message: string;
   checkedAt: string;
 }
@@ -915,6 +943,9 @@ export interface SettingsStateResponse {
     configured: boolean;
     hasToken: boolean;
     hasChatId: boolean;
+    primaryChatIdsCount: number;
+    activeRecipientsCount: number;
+    recipients: TelegramRecipient[];
     enabled: boolean;
     lastSentAt: string | null;
     lastError: string | null;
