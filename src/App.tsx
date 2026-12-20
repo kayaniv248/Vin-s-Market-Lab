@@ -114,7 +114,7 @@ export default function App() {
     return unsub;
   }, [refreshAuthStatus]);
 
-  const dataBlockedByLock = Boolean(authStatus?.fullLock && !authStatus.authenticated);
+  const dataBlockedByLock = Boolean(authStatus?.fullLock && !authStatus.sessionAuthenticated);
 
   const toggleSound = useCallback(() => {
     setSoundEnabled((prev) => {
@@ -286,6 +286,7 @@ export default function App() {
     return (
       <FullAppLockScreen
         status={authStatus}
+        onRefresh={refreshAuthStatus}
         onSuccess={(next) => {
           setAuthStatus(next);
           setAuthPrompt({ open: false });

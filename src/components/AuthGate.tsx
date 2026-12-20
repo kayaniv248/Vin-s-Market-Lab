@@ -1,10 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Eye, EyeOff, KeyRound, Lock, Send, ShieldCheck, X } from 'lucide-react';
-import type { AuthStatusResponse } from '../types/market';
+import { Eye, EyeOff, KeyRound, Lock, RefreshCw, Send, ShieldCheck, X } from 'lucide-react';
+import type { AuthLockScope, AuthStatusResponse } from '../types/market';
 import { setAuthSession } from '../utils/auth';
 
 interface AuthFormCardProps {
   status: AuthStatusResponse | null;
+  scope?: AuthLockScope;
   reason?: string | null;
   onSuccess: (nextStatus: AuthStatusResponse) => void;
   onCancel?: () => void;
@@ -18,9 +19,9 @@ function fmtCountdown(sec: number): string {
   return `${m}:${String(r).padStart(2, '0')}`;
 }
 
-export function AuthFormCard({ status, reason, onSuccess, onCancel, title }: AuthFormCardProps) {
+export function AuthFormCard({ status, scope = 'settings', reason, onSuccess, onCancel, title }: AuthFormCardProps) {
   const otpAvailable = Boolean(status?.otpAvailable);
-  const needsSetup = Boolean(status?.needsSetup);
+  const needsSetup = Boolean(status?.needsSetup) && scope === 'settings';
   const minLen = status?.minPasswordLength || 8;
 
   const [mode, setMode] = useState<'otp' | 'password'>(() => (otpAvailable ? 'otp' : 'password'));
@@ -122,6 +123,12 @@ export function AuthFormCard({ status, reason, onSuccess, onCancel, title }: Aut
         needsSetup: Boolean(status?.needsSetup),
         source: status?.source || 'unconfigured',
         authenticated: true,
+        sessionAuthenticated: true,
+        settingsAuthenticated: true,
+        sessionLockSource: status?.sessionLockSource || 'unconfigured',
+        settingsLockSource: status?.settingsLockSource || 'unconfigured',
+        hasDedicatedSessionPassword: Boolean(status?.hasDedicatedSessionPassword),
+        hasDedicatedSettingsPassword: Boolean(status?.hasDedicatedSettingsPassword),
         fullLock: Boolean(status?.fullLock),
         lockedUntilMs: null,
         minPasswordLength: minLen,
@@ -166,18 +173,25 @@ export function AuthFormCard({ status, reason, onSuccess, onCancel, title }: Aut
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
+        body: JSON.stringify(needsSetup ? { password } : { password, scope }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.token) {
         setError(json?.error || 'Verification failed. Please try again.');
         return;
       }
+      const isSettings = json.scope !== 'session';
       const nextStatus: AuthStatusResponse = json.status || {
         configured: true,
         needsSetup: false,
         source: status?.source === 'env' ? 'env' : 'claimed',
-        authenticated: true,
+        authenticated: isSettings,
+        sessionAuthenticated: true,
+        settingsAuthenticated: isSettings,
+        sessionLockSource: status?.sessionLockSource || 'unconfigured',
+        settingsLockSource: status?.settingsLockSource || 'unconfigured',
+        hasDedicatedSessionPassword: Boolean(status?.hasDedicatedSessionPassword),
+        hasDedicatedSettingsPassword: Boolean(status?.hasDedicatedSettingsPassword),
         fullLock: Boolean(status?.fullLock),
         lockedUntilMs: null,
         minPasswordLength: minLen,
@@ -212,7 +226,14 @@ export function AuthFormCard({ status, reason, onSuccess, onCancel, title }: Aut
           </div>
           <div>
             <h2 className="font-display text-xl font-bold leading-tight text-[#141a26]">
-              {title || (mode === 'otp' ? 'Authorize via Telegram OTP' : needsSetup ? 'Set Admin Password' : 'Admin Unlock Required')}
+              {title ||
+                (mode === 'otp'
+                  ? 'Authorize via Telegram OTP'
+                  : needsSetup
+                    ? 'Set Settings Lock Password'
+                    : scope === 'session'
+                      ? 'Session Locked'
+                      : 'Settings Lock Required')}
             </h2>
             <p className="text-xs text-[#6b7385]">
               {mode === 'otp'
@@ -221,7 +242,9 @@ export function AuthFormCard({ status, reason, onSuccess, onCancel, title }: Aut
                   : 'Single-use code verification on your primary Telegram chat'
                 : needsSetup
                   ? 'First-time protection setup for Settings & Telegram'
-                  : 'Enter your password to unlock protected controls'}
+                  : scope === 'session'
+                    ? 'Enter your Session Lock password to access the terminal'
+                    : 'Enter your Settings Lock password to unlock controls'}
             </p>
           </div>
         </div>
@@ -379,7 +402,11 @@ export function AuthFormCard({ status, reason, onSuccess, onCancel, title }: Aut
 
           <div>
             <label className="mb-1 block text-xs font-semibold text-[#141a26]">
-              {needsSetup ? `New Admin Password (min ${minLen} chars)` : 'Admin Password'}
+              {needsSetup
+                ? `New Settings Lock Password (min ${minLen} chars)`
+                : scope === 'session'
+                  ? 'Session Lock Password'
+                  : 'Settings Lock Password'}
             </label>
             <div className="relative">
               <input
@@ -388,7 +415,13 @@ export function AuthFormCard({ status, reason, onSuccess, onCancel, title }: Aut
                 onChange={(e) => setPassword(e.target.value)}
                 autoFocus
                 autoComplete={needsSetup ? 'new-password' : 'current-password'}
-                placeholder={needsSetup ? 'Create a strong password' : 'Enter password'}
+                placeholder={
+                  needsSetup
+                    ? 'Create a strong password'
+                    : scope === 'session'
+                      ? 'Enter session lock password'
+                      : 'Enter settings lock password'
+                }
                 className="h-10 w-full rounded-md border border-[#d9dee6] bg-[#f8f9fb] px-3 pr-10 text-sm text-[#141a26] placeholder:text-[#8a93a6] focus:border-[#141a26] focus:bg-white focus:outline-none"
               />
               <button
@@ -466,22 +499,66 @@ export function AuthModal({ open, status, reason, onSuccess, onClose }: AuthModa
 interface FullAppLockScreenProps {
   status: AuthStatusResponse | null;
   onSuccess: (nextStatus: AuthStatusResponse) => void;
+  onRefresh?: () => void;
 }
 
-export function FullAppLockScreen({ status, onSuccess }: FullAppLockScreenProps) {
+export function FullAppLockScreen({ status, onSuccess, onRefresh }: FullAppLockScreenProps) {
+  const [showCredentials, setShowCredentials] = useState(false);
+
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-[#edf0f3] p-4">
       <div className="mb-5 text-center">
         <div className="font-display text-3xl font-bold tracking-tight text-[#141a26]">
           VIN&apos;S <span className="text-[#1b8a4b]">MARKET</span>
         </div>
-        <p className="mt-1 text-xs font-medium text-[#6b7385]">Protected Trading Analytics &amp; Alert Console</p>
+        <p className="mt-1 text-xs font-medium text-[#6b7385]">Trading Analytics &amp; Alert Console</p>
       </div>
-      <AuthFormCard
-        status={status}
-        title={status?.otpAvailable ? 'Authorize with Telegram OTP' : status?.needsSetup ? 'Set Admin Password' : 'App Locked'}
-        onSuccess={onSuccess}
-      />
+
+      {showCredentials ? (
+        <AuthFormCard
+          status={status}
+          scope="session"
+          title={status?.otpAvailable ? 'Enter Credentials' : status?.needsSetup ? 'Set Password' : 'Enter Credentials'}
+          onSuccess={onSuccess}
+          onCancel={() => setShowCredentials(false)}
+        />
+      ) : (
+        <div className="w-full max-w-md rounded-xl border border-[#d9dee6] bg-white p-6 text-center shadow-sm">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#f4f6f9] text-[#141a26]">
+            <Lock className="h-5 w-5" />
+          </div>
+          <h2 className="mt-4 font-display text-2xl font-bold tracking-tight text-[#141a26]">
+            Session Off
+          </h2>
+          <p className="mt-2 text-xs leading-relaxed text-[#6b7385]">
+            This live session is currently turned off by the owner. Please check back once the session is turned back on.
+          </p>
+
+          <div className="mt-5 flex flex-col gap-2 sm:flex-row">
+            {onRefresh && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-4 text-xs font-semibold text-[#141a26] hover:border-[#141a26]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Check Again
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowCredentials(true)}
+              className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-md bg-[#141a26] px-4 text-xs font-semibold text-white hover:bg-[#263042]"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              Enter Credentials
+            </button>
+          </div>
+          <p className="mt-3 text-[11px] text-[#8a93a6]">
+            Owner or authorized session password required while Session Lock is on.
+          </p>
+        </div>
+      )}
     </div>
   );
 }

@@ -43,9 +43,19 @@ export function setAuthSession(token: string | null, status?: AuthStatusResponse
 export function clearAuthSession(status?: AuthStatusResponse | null) {
   sessionToken = null;
   if (status) {
-    cachedStatus = { ...status, authenticated: false };
+    cachedStatus = {
+      ...status,
+      authenticated: false,
+      sessionAuthenticated: false,
+      settingsAuthenticated: false,
+    };
   } else if (cachedStatus) {
-    cachedStatus = { ...cachedStatus, authenticated: false };
+    cachedStatus = {
+      ...cachedStatus,
+      authenticated: false,
+      sessionAuthenticated: false,
+      settingsAuthenticated: false,
+    };
   }
   emit();
 }
@@ -60,7 +70,7 @@ export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
   const res = await fetch('/api/auth/status', { headers });
   const data = (await res.json()) as AuthStatusResponse;
   cachedStatus = data;
-  if (!data.authenticated && sessionToken) {
+  if (!data.sessionAuthenticated && !data.authenticated && sessionToken) {
     sessionToken = null;
   }
   emit();
@@ -77,18 +87,23 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
     const cloned = res.clone();
     const body = await cloned.json().catch(() => null);
     if (body?.authRequired) {
-      sessionToken = null;
+      const requiredScope = body.requiredScope === 'session' ? 'session' : 'settings';
+      if (requiredScope === 'session') {
+        sessionToken = null;
+      }
       if (cachedStatus) {
         cachedStatus = {
           ...cachedStatus,
           authenticated: false,
+          settingsAuthenticated: false,
+          sessionAuthenticated: requiredScope === 'session' ? false : cachedStatus.sessionAuthenticated,
           needsSetup: typeof body.needsSetup === 'boolean' ? body.needsSetup : cachedStatus.needsSetup,
           fullLock: typeof body.fullLock === 'boolean' ? body.fullLock : cachedStatus.fullLock,
         };
       }
       emit({
         promptOpen: true,
-        promptReason: typeof body.error === 'string' ? body.error : 'Admin unlock required.',
+        promptReason: typeof body.error === 'string' ? body.error : 'Settings lock active. Unlock required.',
       });
     }
   }

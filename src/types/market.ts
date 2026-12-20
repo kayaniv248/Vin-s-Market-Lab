@@ -1107,11 +1107,22 @@ export interface OptionStraddlePulseResponse {
   snapshotWindowSec: number | null;
 }
 
+export type AuthLockScope = 'session' | 'settings';
+export type AuthSourceKind = 'env' | 'claimed' | 'unconfigured';
+export type SessionLockSource = 'env_session' | 'env_settings' | 'env_admin' | 'claimed' | 'unconfigured';
+export type SettingsLockSource = 'env_settings' | 'env_admin' | 'claimed' | 'unconfigured';
+
 export interface AuthStatusResponse {
   configured: boolean;
   needsSetup: boolean;
-  source: 'env' | 'claimed' | 'unconfigured';
+  source: AuthSourceKind;
   authenticated: boolean;
+  sessionAuthenticated: boolean;
+  settingsAuthenticated: boolean;
+  sessionLockSource: SessionLockSource;
+  settingsLockSource: SettingsLockSource;
+  hasDedicatedSessionPassword: boolean;
+  hasDedicatedSettingsPassword: boolean;
   fullLock: boolean;
   lockedUntilMs: number | null;
   minPasswordLength: number;

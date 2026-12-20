@@ -622,15 +622,15 @@ export function SettingsView({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setSecMsg({ tone: 'err', text: json?.error || 'Could not update Full App Lock.' });
+        setSecMsg({ tone: 'err', text: json?.error || 'Could not update Session Lock.' });
         return;
       }
       if (json.status) onAuthStatusChange?.(json.status);
       setSecMsg({
         tone: 'ok',
         text: json.status?.fullLock
-          ? 'Full App Lock enabled. Visitors must unlock before viewing market data.'
-          : 'Full App Lock disabled. Market charts stay read-only while Settings & Telegram stay locked.',
+          ? 'Session Lock enabled. Visitors must unlock with the Session Lock password or Telegram OTP before viewing the app.'
+          : 'Session Lock disabled. Charts stay open while Settings & Telegram stay locked.',
       });
     } catch {
       setSecMsg({ tone: 'err', text: 'Could not reach the server.' });
@@ -2000,7 +2000,13 @@ export function SettingsView({
                 </p>
               </div>
               <span className="font-mono text-[11px] font-semibold text-[#1b8a4b]">
-                {authStatus?.source === 'env' ? 'APP_ADMIN_PASSWORD Secret' : 'Saved Admin Password'}
+                {authStatus?.settingsLockSource === 'env_settings'
+                  ? 'APP_SETTINGS_LOCK_PASSWORD'
+                  : authStatus?.settingsLockSource === 'env_admin'
+                    ? 'APP_ADMIN_PASSWORD Secret'
+                    : authStatus?.source === 'claimed'
+                      ? 'Saved Settings Password'
+                      : 'Telegram OTP Primary'}
               </span>
             </div>
 
@@ -2011,7 +2017,7 @@ export function SettingsView({
                   <div className="text-xs font-bold text-[#141a26]">Primary Telegram OTP</div>
                   <p className="mt-0.5 text-[11px] text-[#6b7385]">
                     {authStatus?.otpAvailable
-                      ? `Single-use 6-digit login codes send strictly to your primary TELEGRAM_CHAT_ID (${authStatus.otpMaskedTarget || '••••'}) — never to broadcast subscribers.`
+                      ? `Single-use 6-digit login codes send strictly to your primary TELEGRAM_CHAT_ID (${authStatus.otpMaskedTarget || '••••'}) — unlocks both Session & Settings.`
                       : 'Add TELEGRAM_BOT_TOKEN and your primary TELEGRAM_CHAT_ID in Settings → Secrets to authorize with OTP on Telegram.'}
                   </p>
                 </div>
@@ -2024,14 +2030,50 @@ export function SettingsView({
                 </span>
               </div>
 
-              {/* Full App Lock Toggle */}
+              {/* Secret Lock Passwords Summary */}
+              <div className="grid grid-cols-1 gap-2.5 py-3.5 sm:grid-cols-2">
+                <div className="rounded-md border border-[#eef1f5] bg-[#f8f9fb] px-3 py-2.5">
+                  <div className="text-[11px] font-bold text-[#141a26]">Session Lock Password</div>
+                  <div className="mt-0.5 font-mono text-[10.5px] font-semibold text-[#1b8a4b]">
+                    {authStatus?.sessionLockSource === 'env_session'
+                      ? 'APP_SESSION_LOCK_PASSWORD (Dedicated)'
+                      : authStatus?.sessionLockSource === 'env_settings'
+                        ? 'Uses APP_SETTINGS_LOCK_PASSWORD'
+                        : authStatus?.sessionLockSource === 'env_admin'
+                          ? 'Uses APP_ADMIN_PASSWORD'
+                          : authStatus?.sessionLockSource === 'claimed'
+                            ? 'Uses Saved Password'
+                            : 'Not set yet'}
+                  </div>
+                  <p className="mt-1 text-[10.5px] text-[#6b7385]">
+                    Unlocks charts &amp; Alerts when Session Lock is On (keeps Settings locked if separate).
+                  </p>
+                </div>
+                <div className="rounded-md border border-[#eef1f5] bg-[#f8f9fb] px-3 py-2.5">
+                  <div className="text-[11px] font-bold text-[#141a26]">Settings Lock Password</div>
+                  <div className="mt-0.5 font-mono text-[10.5px] font-semibold text-[#1b8a4b]">
+                    {authStatus?.settingsLockSource === 'env_settings'
+                      ? 'APP_SETTINGS_LOCK_PASSWORD (Dedicated)'
+                      : authStatus?.settingsLockSource === 'env_admin'
+                        ? 'Uses APP_ADMIN_PASSWORD'
+                        : authStatus?.settingsLockSource === 'claimed'
+                          ? 'Saved Admin Password'
+                          : 'Not set yet'}
+                  </div>
+                  <p className="mt-1 text-[10.5px] text-[#6b7385]">
+                    Unlocks Settings, broker keys, Telegram lists, schedules, and manual sends.
+                  </p>
+                </div>
+              </div>
+
+              {/* Full App / Session Lock Toggle */}
               <div className="flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0 flex-1">
-                  <div className="text-xs font-bold text-[#141a26]">Full App Lock</div>
+                  <div className="text-xs font-bold text-[#141a26]">Session Lock (Full App Lock)</div>
                   <p className="mt-0.5 text-[11px] text-[#6b7385]">
                     {authStatus?.fullLock
-                      ? 'On — Market charts, Option Chain, Alerts, and PNG previews all require unlocking first.'
-                      : 'Off — Visitors can browse read-only charts while Settings, Telegram recipients, and actions stay protected.'}
+                      ? 'On — Opening the app link prompts for your Session Lock password or Telegram OTP first.'
+                      : 'Off — App link opens read-only charts directly while Settings, Telegram lists, and actions stay locked.'}
                   </p>
                 </div>
                 <button
@@ -2044,7 +2086,7 @@ export function SettingsView({
                       : 'border border-[#d9dee6] bg-white text-[#141a26] hover:border-[#141a26]'
                   }`}
                 >
-                  {savingFullLock ? 'Saving…' : authStatus?.fullLock ? 'Full Lock: On' : 'Full Lock: Off'}
+                  {savingFullLock ? 'Saving…' : authStatus?.fullLock ? 'Session Lock: On' : 'Session Lock: Off'}
                 </button>
               </div>
 
@@ -2071,7 +2113,7 @@ export function SettingsView({
               {/* Password Management */}
               <div className="py-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-bold text-[#141a26]">Admin Password</div>
+                  <div className="text-xs font-bold text-[#141a26]">Settings Lock Password</div>
                   <span className="font-mono text-[10.5px] text-[#6b7385]">
                     {authStatus?.source === 'env'
                       ? 'Managed by environment secret'
@@ -2083,11 +2125,14 @@ export function SettingsView({
 
                 {authStatus?.source === 'env' ? (
                   <p className="mt-1.5 rounded-md border border-[#dbe7fe] bg-[#eef4ff] px-3 py-2 text-[11px] text-[#1e40af]">
-                    Your password is controlled by <strong className="font-mono">APP_ADMIN_PASSWORD</strong> in Settings → Secrets. Update that secret and restart the app whenever you want to rotate it.
+                    Your passwords are controlled via AI Studio <strong>Settings → Secrets</strong> (
+                    <strong className="font-mono">APP_SESSION_LOCK_PASSWORD</strong> and{' '}
+                    <strong className="font-mono">APP_SETTINGS_LOCK_PASSWORD</strong>, with{' '}
+                    <strong className="font-mono">APP_ADMIN_PASSWORD</strong> as fallback). Update them there and restart the app to rotate.
                   </p>
                 ) : authStatus?.source === 'unconfigured' ? (
                   <p className="mt-1.5 rounded-md border border-[#eef1f5] bg-[#f8f9fb] px-3 py-2 text-[11px] text-[#525b6e]">
-                    You are authorized via Primary Telegram OTP. You can optionally set a backup password anytime from the <strong>Password</strong> tab on the unlock screen or via <strong className="font-mono">APP_ADMIN_PASSWORD</strong> in Settings → Secrets.
+                    You are authorized via Primary Telegram OTP. Add <strong className="font-mono">APP_SESSION_LOCK_PASSWORD</strong> and <strong className="font-mono">APP_SETTINGS_LOCK_PASSWORD</strong> in <strong>Settings → Secrets</strong> (or set a fallback password on the unlock screen).
                   </p>
                 ) : (
                   <form onSubmit={handleChangeAdminPassword} className="mt-3 space-y-2.5">

@@ -276,27 +276,45 @@ async function startServer() {
     if (!result.ok) {
       return res.status(400).json({ error: result.error || 'Could not set admin password.' });
     }
+    const base = authStatusFor(req);
     res.status(201).json({
       ok: true,
       token: result.token,
+      scope: result.scope || 'settings',
       expiresAt: result.expiresAt,
-      status: { ...authStatusFor(req), authenticated: true },
+      status: {
+        ...base,
+        configured: true,
+        needsSetup: false,
+        authenticated: true,
+        sessionAuthenticated: true,
+        settingsAuthenticated: true,
+      },
     });
   });
 
   app.post('/api/auth/login', authLimiter, (req, res) => {
-    const result = verifyAdminLogin(req.body?.password, getClientIp(req));
+    const requestedScope = req.body?.scope === 'session' ? 'session' : 'settings';
+    const result = verifyAdminLogin(req.body?.password, getClientIp(req), requestedScope);
     if (!result.ok) {
       if (result.retryAfterSec) {
         res.setHeader('Retry-After', String(result.retryAfterSec));
       }
       return res.status(result.status || 401).json({ error: result.error || 'Authentication failed.' });
     }
+    const base = authStatusFor(req);
+    const isSettings = result.scope === 'settings';
     res.json({
       ok: true,
       token: result.token,
+      scope: result.scope,
       expiresAt: result.expiresAt,
-      status: { ...authStatusFor(req), authenticated: true },
+      status: {
+        ...base,
+        authenticated: isSettings,
+        settingsAuthenticated: isSettings,
+        sessionAuthenticated: true,
+      },
     });
   });
 
@@ -331,11 +349,18 @@ async function startServer() {
       }
       return res.status(result.status || 401).json({ error: result.error || 'Invalid OTP code.' });
     }
+    const base = authStatusFor(req);
     res.json({
       ok: true,
       token: result.token,
+      scope: 'settings',
       expiresAt: result.expiresAt,
-      status: { ...authStatusFor(req), authenticated: true },
+      status: {
+        ...base,
+        authenticated: true,
+        sessionAuthenticated: true,
+        settingsAuthenticated: true,
+      },
     });
   });
 

@@ -23,8 +23,11 @@ interface StoredAuthConfig {
   fullLock?: boolean;
 }
 
+export type AuthScope = 'session' | 'settings';
+
 interface SessionRecord {
   tokenHash: string;
+  scope: AuthScope;
   createdAt: number;
   expiresAt: number;
 }
@@ -91,8 +94,20 @@ function saveAuthConfig() {
   }
 }
 
+function getEnvSessionPassword(): string {
+  return String(process.env.APP_SESSION_LOCK_PASSWORD || '').trim();
+}
+
+function getEnvSettingsPassword(): string {
+  return String(process.env.APP_SETTINGS_LOCK_PASSWORD || '').trim();
+}
+
 function getEnvAdminPassword(): string {
   return String(process.env.APP_ADMIN_PASSWORD || '').trim();
+}
+
+function hasAnySettingsEnvPassword(): boolean {
+  return Boolean(getEnvSettingsPassword() || getEnvAdminPassword());
 }
 
 export function hashPassword(password: string): string {
@@ -162,31 +177,46 @@ function pruneExpired() {
 // Periodically evict stale rate-limit and session records
 setInterval(pruneExpired, 5 * 60 * 1000).unref();
 
-export function createSession(): { token: string; expiresAt: string } {
+export function createSession(scope: AuthScope = 'settings'): {
+  token: string;
+  scope: AuthScope;
+  expiresAt: string;
+} {
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashToken(rawToken);
   const now = Date.now();
   const expiresAt = now + SESSION_TTL_MS;
-  activeSessions.set(tokenHash, { tokenHash, createdAt: now, expiresAt });
+  activeSessions.set(tokenHash, { tokenHash, scope, createdAt: now, expiresAt });
   // Keep active session table bounded
   if (activeSessions.size > 50) {
     const oldestKey = activeSessions.keys().next().value;
     if (oldestKey) activeSessions.delete(oldestKey);
   }
-  return { token: rawToken, expiresAt: new Date(expiresAt).toISOString() };
+  return { token: rawToken, scope, expiresAt: new Date(expiresAt).toISOString() };
 }
 
-export function isRequestAuthenticated(req: Request): boolean {
+function getRequestSession(req: Request): SessionRecord | null {
   const token = extractBearerToken(req);
-  if (!token) return false;
+  if (!token) return null;
   const tokenHash = hashToken(token);
   const session = activeSessions.get(tokenHash);
-  if (!session) return false;
+  if (!session) return null;
   if (session.expiresAt <= Date.now()) {
     activeSessions.delete(tokenHash);
-    return false;
+    return null;
   }
-  return true;
+  return session;
+}
+
+/** True only when caller holds a full Settings/Admin unlock session (also grants Session access). */
+export function isRequestAuthenticated(req: Request): boolean {
+  const session = getRequestSession(req);
+  return Boolean(session && session.scope === 'settings');
+}
+
+/** True when caller holds either a Session unlock token or a full Settings/Admin token. */
+export function isSessionAuthenticated(req: Request): boolean {
+  return Boolean(getRequestSession(req));
 }
 
 export function revokeRequestSession(req: Request): void {
@@ -199,10 +229,24 @@ export function revokeAllSessions(): void {
   activeSessions.clear();
 }
 
-export function getAuthSource(): 'env' | 'claimed' | 'unconfigured' {
+export function getSettingsLockSource(): 'env_settings' | 'env_admin' | 'claimed' | 'unconfigured' {
   loadAuthConfig();
-  if (getEnvAdminPassword()) return 'env';
+  if (getEnvSettingsPassword()) return 'env_settings';
+  if (getEnvAdminPassword()) return 'env_admin';
   if (storedConfig.passwordHash) return 'claimed';
+  return 'unconfigured';
+}
+
+export function getSessionLockSource(): 'env_session' | 'env_settings' | 'env_admin' | 'claimed' | 'unconfigured' {
+  loadAuthConfig();
+  if (getEnvSessionPassword()) return 'env_session';
+  return getSettingsLockSource();
+}
+
+export function getAuthSource(): 'env' | 'claimed' | 'unconfigured' {
+  const settingsSrc = getSettingsLockSource();
+  if (settingsSrc === 'env_settings' || settingsSrc === 'env_admin') return 'env';
+  if (settingsSrc === 'claimed') return 'claimed';
   return 'unconfigured';
 }
 
@@ -231,6 +275,12 @@ export function getPublicAuthStatus(
 ) {
   loadAuthConfig();
   const source = getAuthSource();
+  const sessionLockSource = getSessionLockSource();
+  const settingsLockSource = getSettingsLockSource();
+  const hasDedicatedSessionPassword = Boolean(getEnvSessionPassword());
+  const hasDedicatedSettingsPassword = Boolean(getEnvSettingsPassword());
+  const sessionAuthenticated = isSessionAuthenticated(req);
+  const settingsAuthenticated = isRequestAuthenticated(req);
   const ip = getClientIp(req);
   const fail = loginFailures.get(ip);
   const now = Date.now();
@@ -238,10 +288,16 @@ export function getPublicAuthStatus(
   const otpState = getOtpRuntimeState();
 
   return {
-    configured: source !== 'unconfigured',
-    needsSetup: source === 'unconfigured',
+    configured: settingsLockSource !== 'unconfigured' || sessionLockSource !== 'unconfigured',
+    needsSetup: settingsLockSource === 'unconfigured',
     source,
-    authenticated: isRequestAuthenticated(req),
+    authenticated: settingsAuthenticated,
+    sessionAuthenticated,
+    settingsAuthenticated,
+    sessionLockSource,
+    settingsLockSource,
+    hasDedicatedSessionPassword,
+    hasDedicatedSettingsPassword,
     fullLock: isFullLockEnabled(),
     lockedUntilMs,
     minPasswordLength: MIN_PASSWORD_LEN,
@@ -288,11 +344,15 @@ export function claimInitialAdminPassword(passwordRaw: unknown): {
   ok: boolean;
   error?: string;
   token?: string;
+  scope?: AuthScope;
   expiresAt?: string;
 } {
   loadAuthConfig();
-  if (getEnvAdminPassword()) {
-    return { ok: false, error: 'Admin password is already managed by APP_ADMIN_PASSWORD in Secrets.' };
+  if (hasAnySettingsEnvPassword()) {
+    return {
+      ok: false,
+      error: 'Settings password is already managed in AI Studio Settings → Secrets.',
+    };
   }
   if (storedConfig.passwordHash) {
     return { ok: false, error: 'Admin password has already been claimed. Please sign in instead.' };
@@ -307,19 +367,21 @@ export function claimInitialAdminPassword(passwordRaw: unknown): {
   storedConfig.passwordHash = hashPassword(password);
   storedConfig.claimedAt = new Date().toISOString();
   saveAuthConfig();
-  const session = createSession();
-  return { ok: true, token: session.token, expiresAt: session.expiresAt };
+  const session = createSession('settings');
+  return { ok: true, token: session.token, scope: session.scope, expiresAt: session.expiresAt };
 }
 
 export function verifyAdminLogin(
   passwordRaw: unknown,
-  ip: string
+  ip: string,
+  requestedScope: AuthScope = 'settings'
 ): {
   ok: boolean;
   status?: number;
   error?: string;
   retryAfterSec?: number;
   token?: string;
+  scope?: AuthScope;
   expiresAt?: string;
 } {
   loadAuthConfig();
@@ -333,12 +395,18 @@ export function verifyAdminLogin(
     };
   }
 
-  const source = getAuthSource();
-  if (source === 'unconfigured') {
+  const envSession = getEnvSessionPassword();
+  const envSettings = getEnvSettingsPassword();
+  const envAdmin = getEnvAdminPassword();
+  const settingsConfigured = Boolean(envSettings || envAdmin || storedConfig.passwordHash);
+  const sessionConfigured = Boolean(envSession || settingsConfigured);
+
+  const label = requestedScope === 'session' ? 'session lock' : 'settings lock';
+  if (requestedScope === 'session' ? !sessionConfigured : !settingsConfigured) {
     return {
       ok: false,
       status: 400,
-      error: 'No admin password is set yet. Create one using the first-time setup form.',
+      error: 'No password is set yet. Create one using the setup form or configure it in Settings → Secrets.',
     };
   }
 
@@ -351,18 +419,27 @@ export function verifyAdminLogin(
       retryAfterSec: f.retryAfterSec || undefined,
       error: f.locked
         ? `Too many failed attempts. Locked for ${Math.ceil(f.retryAfterSec / 60)} minute(s).`
-        : `Incorrect admin password (${f.remaining} attempt(s) remaining).`,
+        : `Incorrect ${label} password (${f.remaining} attempt(s) remaining).`,
     };
   }
 
-  const envPass = getEnvAdminPassword();
-  const valid = envPass
-    ? verifyEnvPassword(password, envPass)
-    : storedConfig.passwordHash
-      ? verifyPasswordHash(password, storedConfig.passwordHash)
-      : false;
+  // Evaluate env secret matches with constant-time comparisons
+  const matchedEnvSettings = envSettings ? verifyEnvPassword(password, envSettings) : false;
+  const matchedEnvAdmin = envAdmin ? verifyEnvPassword(password, envAdmin) : false;
+  const matchedEnvSession = envSession ? verifyEnvPassword(password, envSession) : false;
+  const canUseClaimedFallback = !envSettings && !envAdmin && Boolean(storedConfig.passwordHash);
+  const matchedClaimed = canUseClaimedFallback && storedConfig.passwordHash
+    ? verifyPasswordHash(password, storedConfig.passwordHash)
+    : false;
 
-  if (!valid) {
+  let grantedScope: AuthScope | null = null;
+  if (matchedEnvSettings || matchedEnvAdmin || matchedClaimed) {
+    grantedScope = 'settings';
+  } else if (requestedScope === 'session' && matchedEnvSession) {
+    grantedScope = 'session';
+  }
+
+  if (!grantedScope) {
     const f = recordLoginFailure(ip);
     return {
       ok: false,
@@ -370,13 +447,13 @@ export function verifyAdminLogin(
       retryAfterSec: f.retryAfterSec || undefined,
       error: f.locked
         ? `Too many failed attempts. Locked for ${Math.ceil(f.retryAfterSec / 60)} minute(s).`
-        : `Incorrect admin password (${f.remaining} attempt(s) remaining).`,
+        : `Incorrect ${label} password (${f.remaining} attempt(s) remaining).`,
     };
   }
 
   clearLoginFailures(ip);
-  const session = createSession();
-  return { ok: true, token: session.token, expiresAt: session.expiresAt };
+  const session = createSession(grantedScope);
+  return { ok: true, token: session.token, scope: session.scope, expiresAt: session.expiresAt };
 }
 
 function hashOtpCode(salt: string, code: string): string {
@@ -549,10 +626,10 @@ export function updateSecurityPreferences(input: {
   let passwordChanged = false;
 
   if (input.newPassword !== undefined) {
-    if (getEnvAdminPassword()) {
+    if (hasAnySettingsEnvPassword()) {
       return {
         ok: false,
-        error: 'Password is managed via APP_ADMIN_PASSWORD in AI Studio Settings → Secrets.',
+        error: 'Settings password is managed by APP_SETTINGS_LOCK_PASSWORD / APP_ADMIN_PASSWORD in AI Studio Settings → Secrets.',
       };
     }
     const curr = typeof input.currentPassword === 'string' ? input.currentPassword : '';
@@ -583,8 +660,9 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction) {
   if (!isRequestAuthenticated(req)) {
     res.setHeader('Cache-Control', 'no-store');
     res.status(401).json({
-      error: 'Admin unlock required. Authorize with Telegram OTP or your admin password.',
+      error: 'Settings lock active. Authorize with Telegram OTP or your Settings Lock password.',
       authRequired: true,
+      requiredScope: 'settings',
       needsSetup: getAuthSource() === 'unconfigured',
     });
     return;
@@ -593,11 +671,12 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction) {
 }
 
 export function requireAccessWhenLocked(req: Request, res: Response, next: NextFunction) {
-  if (isFullLockEnabled() && !isRequestAuthenticated(req)) {
+  if (isFullLockEnabled() && !isSessionAuthenticated(req)) {
     res.setHeader('Cache-Control', 'no-store');
     res.status(401).json({
-      error: 'App is locked. Authorize with Telegram OTP or your admin password to view market data.',
+      error: 'Session locked. Authorize with Telegram OTP or your Session Lock password to continue.',
       authRequired: true,
+      requiredScope: 'session',
       fullLock: true,
       needsSetup: getAuthSource() === 'unconfigured',
     });
