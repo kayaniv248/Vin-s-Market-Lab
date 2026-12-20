@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { BellRing, ClipboardCheck, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { AlertCondition, AlertSide, AlertsStateResponse, SmartMoneySnapshot } from '../types/market';
+import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtInr, fmtPct, moveTone } from '../utils/format';
 import { playAlertChime } from '../utils/sound';
 import { PostMarketAnalysisPanel } from './PostMarketAnalysisPanel';
@@ -51,7 +52,7 @@ export function AlertsView({
       return;
     }
 
-    const res = await fetch('/api/alerts/rules', {
+    const res = await authFetch('/api/alerts/rules', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sym: cleanSym, side, condition, targetPrice: target, note: noteInput }),
@@ -69,7 +70,7 @@ export function AlertsView({
   };
 
   const handleDeleteRule = async (id: string) => {
-    const res = await fetch(`/api/alerts/rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const res = await authFetch(`/api/alerts/rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
     if (res.ok) {
       const data = await res.json();
       if (data.state) onStateChange(data.state);
@@ -79,7 +80,7 @@ export function AlertsView({
   const handleScanNow = async () => {
     setScanning(true);
     try {
-      const res = await fetch('/api/alerts/scan', { method: 'POST' });
+      const res = await authFetch('/api/alerts/scan', { method: 'POST' });
       const data = await res.json();
       if (data.state) onStateChange(data.state);
       if (data.newCount > 0 && soundEnabled) {
@@ -91,7 +92,7 @@ export function AlertsView({
   };
 
   const handleClearAlerts = async () => {
-    const res = await fetch('/api/alerts/clear', { method: 'POST' });
+    const res = await authFetch('/api/alerts/clear', { method: 'POST' });
     if (res.ok) {
       const data = await res.json();
       if (data.state) onStateChange(data.state);

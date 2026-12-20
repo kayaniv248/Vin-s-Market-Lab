@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ExternalLink, ChevronRight } from 'lucide-react';
 import type { HorizonRange, SectorDetailResponse, SectorHorizonResponse } from '../types/market';
+import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtInr, fmtPct, moveTone, safeHref } from '../utils/format';
 
 interface SectorMapViewProps {
@@ -28,7 +29,7 @@ export function SectorMapView({ onSelectSymbol }: SectorMapViewProps) {
     let active = true;
     setLoading(true);
     setError(null);
-    fetch(`/api/sector/horizon?range=${encodeURIComponent(range)}`)
+    authFetch(`/api/sector/horizon?range=${encodeURIComponent(range)}`)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: SectorHorizonResponse) => {
         if (!active) return;
@@ -52,7 +53,7 @@ export function SectorMapView({ onSelectSymbol }: SectorMapViewProps) {
     if (!selectedSector) return;
     let active = true;
     setDetailLoading(true);
-    fetch(`/api/sector/detail?name=${encodeURIComponent(selectedSector)}&range=${encodeURIComponent(range)}`)
+    authFetch(`/api/sector/detail?name=${encodeURIComponent(selectedSector)}&range=${encodeURIComponent(range)}`)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: SectorDetailResponse) => {
         if (!active) return;

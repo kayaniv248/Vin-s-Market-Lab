@@ -97,6 +97,68 @@ function getTelegramCreds() {
   };
 }
 
+export function maskTelegramChatId(chatId: string): string {
+  const clean = String(chatId || '').trim();
+  if (!clean) return '••••';
+  if (clean.length <= 4) return '••••';
+  const tail = clean.slice(-4);
+  return `••••${tail}`;
+}
+
+export function getPrimaryTelegramOtpTarget(): {
+  available: boolean;
+  maskedChatId: string | null;
+} {
+  const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const primaryIds = getPrimaryEnvChatIds();
+  if (!token || primaryIds.length === 0) {
+    return { available: false, maskedChatId: null };
+  }
+  return {
+    available: true,
+    maskedChatId: maskTelegramChatId(primaryIds[0]),
+  };
+}
+
+export async function sendTelegramOtpToPrimary(
+  code: string,
+  expiresInMinutes: number
+): Promise<{ ok: boolean; maskedChatId?: string; error?: string }> {
+  const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const primaryIds = getPrimaryEnvChatIds();
+  if (!token) {
+    return { ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured in Settings → Secrets.' };
+  }
+  if (primaryIds.length === 0) {
+    return { ok: false, error: 'Primary TELEGRAM_CHAT_ID is not configured in Settings → Secrets.' };
+  }
+  const primaryChatId = primaryIds[0];
+  const maskedChatId = maskTelegramChatId(primaryChatId);
+  const istTime = new Date().toLocaleTimeString('en-IN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+    timeZone: 'Asia/Kolkata',
+  });
+  const html = [
+    `<b>🔐 Vin's Market — One-Time Login Code</b>`,
+    ``,
+    `Your OTP: <code>${escapeHtml(code)}</code>`,
+    ``,
+    `Valid for <b>${expiresInMinutes} minutes</b> (single use only).`,
+    `Requested at: ${escapeHtml(istTime)} IST`,
+    ``,
+    `<i>Never share this code with anyone. If you did not request it, you can safely ignore this message.</i>`,
+  ].join('\n');
+
+  const res = await deliverSingleTelegramMessage(token, primaryChatId, html);
+  if (!res.ok) {
+    return { ok: false, maskedChatId, error: res.error || 'Could not deliver OTP to your primary Telegram chat.' };
+  }
+  return { ok: true, maskedChatId };
+}
+
 function escapeHtml(str: string): string {
   return String(str)
     .replace(/&/g, '&amp;')

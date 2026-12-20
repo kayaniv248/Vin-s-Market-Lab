@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Activity, Bell, Globe, Layers, LayoutGrid, RefreshCw, Search, Settings, TrendingUp, X } from 'lucide-react';
-import type { AlertsStateResponse, SettingsStateResponse, SmartMoneySnapshot, TriggeredAlert } from './types/market';
+import { Activity, Bell, Globe, Layers, LayoutGrid, Lock, RefreshCw, Search, Settings, TrendingUp, Unlock, X } from 'lucide-react';
+import type {
+  AlertsStateResponse,
+  AuthStatusResponse,
+  SettingsStateResponse,
+  SmartMoneySnapshot,
+  TriggeredAlert,
+} from './types/market';
 import { SmartMoneyView } from './components/SmartMoneyView';
 import { MarketPulseView } from './components/MarketPulseView';
 import { SectorMapView } from './components/SectorMapView';
@@ -11,6 +17,14 @@ import { SettingsView, type SettingsTab } from './components/SettingsView';
 import { StockDetailModal } from './components/StockDetailModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { AuthFormCard, AuthModal, FullAppLockScreen } from './components/AuthGate';
+import {
+  authFetch,
+  clearAuthSession,
+  fetchAuthStatus,
+  openAuthPrompt,
+  subscribeAuth,
+} from './utils/auth';
 import { fmtInr, fmtPct, moveTone } from './utils/format';
 import { getClientPrefs } from './utils/prefs';
 import { playAlertChime } from './utils/sound';
@@ -70,6 +84,38 @@ export default function App() {
   const seenAlertIdsRef = useRef<Set<string>>(new Set());
   const alertsBootedRef = useRef(false);
 
+  // App protection / session state (in-memory Bearer token managed by utils/auth)
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authBooted, setAuthBooted] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authPrompt, setAuthPrompt] = useState<{ open: boolean; reason?: string }>({ open: false });
+
+  const refreshAuthStatus = useCallback(() => {
+    setAuthError(null);
+    fetchAuthStatus()
+      .then((st) => {
+        setAuthStatus(st);
+        setAuthBooted(true);
+      })
+      .catch(() => {
+        setAuthError('Could not verify security status. Please retry.');
+        setAuthBooted(true);
+      });
+  }, []);
+
+  useEffect(() => {
+    const unsub = subscribeAuth((ev) => {
+      if (ev.status) setAuthStatus(ev.status);
+      if (typeof ev.promptOpen === 'boolean') {
+        setAuthPrompt({ open: ev.promptOpen, reason: ev.promptReason });
+      }
+    });
+    refreshAuthStatus();
+    return unsub;
+  }, [refreshAuthStatus]);
+
+  const dataBlockedByLock = Boolean(authStatus?.fullLock && !authStatus.authenticated);
+
   const toggleSound = useCallback(() => {
     setSoundEnabled((prev) => {
       const next = !prev;
@@ -84,9 +130,10 @@ export default function App() {
   }, []);
 
   const loadSmartMoney = useCallback(() => {
+    if (dataBlockedByLock) return;
     setSmLoading(true);
     setSmError(null);
-    fetch('/api/sm/live')
+    authFetch('/api/sm/live')
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: SmartMoneySnapshot) => {
         setSmData(d);
@@ -96,10 +143,11 @@ export default function App() {
         setSmError(err.message);
         setSmLoading(false);
       });
-  }, []);
+  }, [dataBlockedByLock]);
 
   const loadAlerts = useCallback(() => {
-    fetch('/api/alerts')
+    if (dataBlockedByLock) return;
+    authFetch('/api/alerts')
       .then((r) => (r.ok ? r.json() : null))
       .then((d: AlertsStateResponse | null) => {
         if (!d) return;
@@ -130,26 +178,40 @@ export default function App() {
         }
       })
       .catch(() => {});
-  }, [soundEnabled]);
+  }, [soundEnabled, dataBlockedByLock]);
+
+  const handleLockSession = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/auth/logout', { method: 'POST' });
+      const json = await res.json().catch(() => null);
+      clearAuthSession(json?.status || null);
+      if (json?.status) setAuthStatus(json.status);
+    } catch {
+      clearAuthSession();
+    }
+  }, []);
 
   useEffect(() => {
+    if (!authBooted || dataBlockedByLock) return;
     loadSmartMoney();
-  }, [loadSmartMoney]);
+  }, [authBooted, dataBlockedByLock, loadSmartMoney]);
 
   useEffect(() => {
+    if (!authBooted || dataBlockedByLock) return;
     loadAlerts();
     const id = window.setInterval(loadAlerts, 8000);
     return () => window.clearInterval(id);
-  }, [loadAlerts]);
+  }, [authBooted, dataBlockedByLock, loadAlerts]);
 
   useEffect(() => {
+    if (!authBooted || dataBlockedByLock) return;
     const ms = smData?.source && smData.source !== 'yahoo' ? refreshSec * 1000 : 15000;
     const id = window.setInterval(loadSmartMoney, ms);
     return () => window.clearInterval(id);
-  }, [loadSmartMoney, smData?.source, refreshSec]);
+  }, [authBooted, dataBlockedByLock, loadSmartMoney, smData?.source, refreshSec]);
 
   useEffect(() => {
-    if (!searchOpen) return;
+    if (!searchOpen || dataBlockedByLock) return;
     const trimmed = query.trim();
     if (!trimmed) {
       setSearchResults([]);
@@ -157,7 +219,7 @@ export default function App() {
     }
     const t = window.setTimeout(() => {
       setSearching(true);
-      fetch(`/api/search?q=${encodeURIComponent(trimmed)}`)
+      authFetch(`/api/search?q=${encodeURIComponent(trimmed)}`)
         .then((r) => (r.ok ? r.json() : { results: [] }))
         .then((d) => {
           setSearchResults(d.results || []);
@@ -166,7 +228,7 @@ export default function App() {
         .catch(() => setSearching(false));
     }, 180);
     return () => window.clearTimeout(t);
-  }, [query, searchOpen]);
+  }, [query, searchOpen, dataBlockedByLock]);
 
   // Desktop keyboard shortcuts: Ctrl+K / Cmd+K opens Search, Esc closes Search
   useEffect(() => {
@@ -186,6 +248,51 @@ export default function App() {
     setSearchOpen(false);
     setModal({ sym, tf, strat, exit });
   };
+
+  if (!authBooted) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#edf0f3] p-6">
+        <div className="text-center">
+          <div className="font-display text-2xl font-bold tracking-tight text-[#141a26]">
+            Vin&apos;s <span className="text-[#1b8a4b]">Market</span>
+          </div>
+          <p className="mt-2 text-xs text-[#6b7385]">Checking security status…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authStatus && authError) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#edf0f3] p-6">
+        <div className="w-full max-w-sm rounded-xl border border-[#d9dee6] bg-white p-6 text-center shadow-sm">
+          <div className="font-display text-2xl font-bold tracking-tight text-[#141a26]">
+            Vin&apos;s <span className="text-[#1b8a4b]">Market</span>
+          </div>
+          <p className="mt-2 text-xs text-[#6b7385]">{authError}</p>
+          <button
+            type="button"
+            onClick={refreshAuthStatus}
+            className="mt-4 min-h-[40px] w-full rounded-md bg-[#141a26] px-4 text-xs font-semibold text-white hover:bg-[#263042]"
+          >
+            Retry Security Check
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (dataBlockedByLock) {
+    return (
+      <FullAppLockScreen
+        status={authStatus}
+        onSuccess={(next) => {
+          setAuthStatus(next);
+          setAuthPrompt({ open: false });
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#edf0f3] pb-16 text-[#141a26] lg:pb-0">
@@ -227,8 +334,38 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Install App (Android/Desktop PWA) + Search NSE */}
+          {/* Zone 3: Admin Lock/Unlock + Install App + Search NSE */}
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (authStatus?.authenticated) {
+                  void handleLockSession();
+                } else {
+                  openAuthPrompt(
+                    authStatus?.needsSetup
+                      ? 'Create an admin password to protect Settings and Telegram controls.'
+                      : 'Unlock admin controls for Settings, Broker & Telegram.'
+                  );
+                }
+              }}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 lg:min-h-[38px] ${
+                authStatus?.authenticated
+                  ? 'border-[#b7e2c8] bg-[#ebf7f0] text-[#145d34] hover:border-[#1b8a4b]'
+                  : 'border-[#d9dee6] bg-white text-[#525b6e] hover:border-[#141a26] hover:text-[#141a26]'
+              }`}
+              title={authStatus?.authenticated ? 'Lock admin session' : 'Unlock admin controls'}
+              aria-label={authStatus?.authenticated ? 'Lock admin session' : 'Unlock admin controls'}
+            >
+              {authStatus?.authenticated ? (
+                <Unlock className="h-3.5 w-3.5" />
+              ) : (
+                <Lock className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {authStatus?.authenticated ? 'Unlocked' : authStatus?.needsSetup ? 'Protect' : 'Unlock'}
+              </span>
+            </button>
             <PWAInstallButton />
             <button
               onClick={() => setSearchOpen(true)}
@@ -312,23 +449,39 @@ export default function App() {
           />
         )}
 
-        {tab === 'settings' && (
-          <SettingsView
-            initialSection={settingsSection}
-            onSectionChange={setSettingsSection}
-            soundEnabled={soundEnabled}
-            onToggleSound={toggleSound}
-            onSettingsApplied={(nextSettings: SettingsStateResponse) => {
-              setRefreshSec(nextSettings.config.quoteRefreshSec);
-              loadSmartMoney();
-              loadAlerts();
-            }}
-            onAlertsStateChange={(next) => {
-              next.alerts.forEach((a) => seenAlertIdsRef.current.add(a.id));
-              setAlertsState(next);
-            }}
-          />
-        )}
+        {tab === 'settings' &&
+          (authStatus?.authenticated ? (
+            <SettingsView
+              initialSection={settingsSection}
+              onSectionChange={setSettingsSection}
+              soundEnabled={soundEnabled}
+              onToggleSound={toggleSound}
+              authStatus={authStatus}
+              onAuthStatusChange={setAuthStatus}
+              onLockNow={handleLockSession}
+              onSettingsApplied={(nextSettings: SettingsStateResponse) => {
+                setRefreshSec(nextSettings.config.quoteRefreshSec);
+                loadSmartMoney();
+                loadAlerts();
+              }}
+              onAlertsStateChange={(next) => {
+                next.alerts.forEach((a) => seenAlertIdsRef.current.add(a.id));
+                setAlertsState(next);
+              }}
+            />
+          ) : (
+            <div className="flex min-h-[55vh] items-center justify-center py-6">
+              <AuthFormCard
+                status={authStatus}
+                title={authStatus?.needsSetup ? 'Protect Settings & Telegram' : 'Unlock Settings & Telegram'}
+                onSuccess={(next) => {
+                  setAuthStatus(next);
+                  loadSmartMoney();
+                  loadAlerts();
+                }}
+              />
+            </div>
+          ))}
       </main>
 
       {/* Quiet Educational Disclaimer Footer */}
@@ -477,6 +630,20 @@ export default function App() {
 
       {/* Offline Connectivity Notice */}
       <OfflineIndicator />
+
+      {/* Admin Unlock Modal for protected actions */}
+      <AuthModal
+        open={authPrompt.open}
+        status={authStatus}
+        reason={authPrompt.reason}
+        onSuccess={(next) => {
+          setAuthStatus(next);
+          setAuthPrompt({ open: false });
+          loadSmartMoney();
+          loadAlerts();
+        }}
+        onClose={() => setAuthPrompt({ open: false })}
+      />
 
       {/* Stock / Index Chart + SMC + Research Modal */}
       {modal && (

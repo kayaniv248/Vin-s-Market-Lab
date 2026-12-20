@@ -15,6 +15,7 @@ import type {
   StraddleRegime,
   StrikeOiPulseRow,
 } from '../types/market';
+import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtInr } from '../utils/format';
 
 interface OptionStraddlePanelProps {
@@ -103,7 +104,7 @@ export function OptionStraddlePanel({
       try {
         const qs = new URLSearchParams({ sym: targetSym });
         if (targetExpiry) qs.set('expiry', targetExpiry);
-        const res = await fetch(`/api/options/straddle?${qs.toString()}`);
+        const res = await authFetch(`/api/options/straddle?${qs.toString()}`);
         const json = await res.json();
         if (!res.ok) {
           throw new Error(json?.error || `HTTP ${res.status}`);

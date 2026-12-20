@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Calculator, Layers, LineChart, RefreshCw, TrendingDown, TrendingUp } from 'lucide-react';
 import type { OptionSignalItem, OptionSignalsResponse } from '../types/market';
+import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtInr, fmtPct, moveTone } from '../utils/format';
 
 interface OptionSignalsPanelProps {
@@ -25,7 +26,7 @@ export function OptionSignalsPanel({
     if (!silent) setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/options/signals${force ? '?refresh=1' : ''}`);
+      const res = await authFetch(`/api/options/signals${force ? '?refresh=1' : ''}`);
       const json = await res.json();
       if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
       setData(json as OptionSignalsResponse);

@@ -40,9 +40,11 @@ import {
   getPostMarketAudit,
   getPostMarketPreviewImage,
   getPrimaryEnvChatIds,
+  getPrimaryTelegramOtpTarget,
   getTelegramBotUsername,
   probeTelegramBot,
   runAlertScan,
+  sendTelegramOtpToPrimary,
   sendTestTelegramAlert,
   startAlertScanner,
   triggerMorningTokenCheck,
@@ -59,6 +61,22 @@ import { getOptionStraddlePulse } from './server/straddle.ts';
 import { clearOrbScanCache, getOrbBreakoutScan } from './server/orb.ts';
 import { getPreMarketBattlePlan } from './server/premarket.ts';
 import { getMarketPulse } from './server/pulse.ts';
+import {
+  claimInitialAdminPassword,
+  createRateLimiter,
+  getPublicAuthStatus,
+  isRequestAuthenticated,
+  issueTelegramOtp,
+  requireAccessWhenLocked,
+  requireAdmin,
+  revokeRequestSession,
+  securityHeadersMiddleware,
+  updateSecurityPreferences,
+  verifyAdminLogin,
+  verifySameOriginOnMutations,
+  verifyTelegramOtp,
+  getClientIp,
+} from './server/security.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -139,17 +157,43 @@ async function startServer() {
   const httpServer = http.createServer(app);
   app.use(express.json({ limit: '16kb' }));
 
-  // Transport & browser security headers (iframe-safe for preview and Android TWA)
-  app.use((req, res, next) => {
-    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-    if (isHttps) {
-      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-    }
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
-    next();
+  // Hardened security headers (CSP, HSTS, nosniff, Referrer-Policy, Permissions-Policy, no-store on /api/*)
+  app.use(securityHeadersMiddleware);
+  app.use('/api', verifySameOriginOnMutations);
+
+  // Tiered per-IP rate limiting
+  const generalApiLimiter = createRateLimiter({
+    name: 'api_general',
+    windowMs: 60 * 1000,
+    max: 180,
+    message: 'Too many requests. Please slow down and try again in a moment.',
   });
+  const authLimiter = createRateLimiter({
+    name: 'api_auth',
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    message: 'Too many authentication attempts. Please wait before trying again.',
+  });
+  const actionLimiter = createRateLimiter({
+    name: 'api_action',
+    windowMs: 60 * 1000,
+    max: 15,
+    message: 'Action rate limit reached. Please wait a minute before sending again.',
+  });
+  const imageLimiter = createRateLimiter({
+    name: 'api_image',
+    windowMs: 60 * 1000,
+    max: 30,
+    message: 'Image preview rate limit reached. Please wait a moment.',
+  });
+  const otpRequestLimiter = createRateLimiter({
+    name: 'api_otp_req',
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    message: 'Too many OTP requests. Please wait 15 minutes before requesting another code.',
+  });
+
+  app.use('/api', generalApiLimiter);
 
   // Google Play Store / Android Digital Asset Links (Trusted Web Activity domain verification)
   app.get('/.well-known/assetlinks.json', (_req, res) => {
@@ -220,13 +264,110 @@ async function startServer() {
     });
   });
 
-  // Settings: Broker API & Telegram API configuration (never exposes raw secrets)
-  app.get('/api/settings', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
+  // App Protection & Admin Authentication Routes
+  const authStatusFor = (req: express.Request) => getPublicAuthStatus(req, getPrimaryTelegramOtpTarget());
+
+  app.get('/api/auth/status', (req, res) => {
+    res.json(authStatusFor(req));
+  });
+
+  app.post('/api/auth/setup', authLimiter, (req, res) => {
+    const result = claimInitialAdminPassword(req.body?.password);
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error || 'Could not set admin password.' });
+    }
+    res.status(201).json({
+      ok: true,
+      token: result.token,
+      expiresAt: result.expiresAt,
+      status: { ...authStatusFor(req), authenticated: true },
+    });
+  });
+
+  app.post('/api/auth/login', authLimiter, (req, res) => {
+    const result = verifyAdminLogin(req.body?.password, getClientIp(req));
+    if (!result.ok) {
+      if (result.retryAfterSec) {
+        res.setHeader('Retry-After', String(result.retryAfterSec));
+      }
+      return res.status(result.status || 401).json({ error: result.error || 'Authentication failed.' });
+    }
+    res.json({
+      ok: true,
+      token: result.token,
+      expiresAt: result.expiresAt,
+      status: { ...authStatusFor(req), authenticated: true },
+    });
+  });
+
+  app.post('/api/auth/otp/request', otpRequestLimiter, async (req, res) => {
+    const target = getPrimaryTelegramOtpTarget();
+    if (!target.available) {
+      return res.status(400).json({
+        error: 'Configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Settings → Secrets to enable Telegram OTP.',
+      });
+    }
+    const result = await issueTelegramOtp(sendTelegramOtpToPrimary, getClientIp(req));
+    if (!result.ok) {
+      if (result.retryAfterSec) {
+        res.setHeader('Retry-After', String(result.retryAfterSec));
+      }
+      return res.status(result.status || 400).json({ error: result.error || 'Could not send OTP.' });
+    }
+    res.json({
+      ok: true,
+      maskedChatId: result.maskedChatId,
+      expiresInSec: result.expiresInSec,
+      cooldownSec: result.cooldownSec,
+      status: authStatusFor(req),
+    });
+  });
+
+  app.post('/api/auth/otp/verify', authLimiter, (req, res) => {
+    const result = verifyTelegramOtp(req.body?.code, getClientIp(req));
+    if (!result.ok) {
+      if (result.retryAfterSec) {
+        res.setHeader('Retry-After', String(result.retryAfterSec));
+      }
+      return res.status(result.status || 401).json({ error: result.error || 'Invalid OTP code.' });
+    }
+    res.json({
+      ok: true,
+      token: result.token,
+      expiresAt: result.expiresAt,
+      status: { ...authStatusFor(req), authenticated: true },
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    revokeRequestSession(req);
+    res.json({ ok: true, status: authStatusFor(req) });
+  });
+
+  app.patch('/api/auth/settings', requireAdmin, authLimiter, (req, res) => {
+    const body = req.body || {};
+    const result = updateSecurityPreferences({
+      fullLock: typeof body.fullLock === 'boolean' ? body.fullLock : undefined,
+      currentPassword: typeof body.currentPassword === 'string' ? body.currentPassword : undefined,
+      newPassword: typeof body.newPassword === 'string' ? body.newPassword : undefined,
+    });
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error || 'Could not update security settings.' });
+    }
+    res.json({
+      ok: true,
+      fullLock: result.fullLock,
+      passwordChanged: result.passwordChanged,
+      status: authStatusFor(req),
+    });
+  });
+
+  // Settings: Broker API & Telegram API configuration (admin protected, never exposes raw secrets)
+  app.get('/api/settings', requireAdmin, (_req, res) => {
     res.json(buildSettingsState());
   });
 
-  app.patch('/api/settings', (req, res) => {
+  app.patch('/api/settings', requireAdmin, (req, res) => {
     const body = req.body || {};
     const prevBroker = getAppSettings().activeBroker;
 
@@ -265,7 +406,7 @@ async function startServer() {
     res.json({ ok: true, config: updated, state: buildSettingsState() });
   });
 
-  app.post('/api/settings/broker/test', async (req, res) => {
+  app.post('/api/settings/broker/test', requireAdmin, actionLimiter, async (req, res) => {
     const rawBroker = req.body?.broker;
     let target: BrokerId = getAppSettings().activeBroker;
     if (rawBroker !== undefined) {
@@ -284,7 +425,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/settings/telegram/test', async (req, res) => {
+  app.post('/api/settings/telegram/test', requireAdmin, actionLimiter, async (req, res) => {
     const mode = req.body?.mode === 'probe' ? 'probe' : 'send';
     const rawChatId = req.body?.chatId !== undefined ? String(req.body.chatId).trim() : '';
     const targetChatId = rawChatId ? normalizeTelegramChatId(rawChatId) : undefined;
@@ -333,7 +474,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/settings/telegram/recipients', async (req, res) => {
+  app.post('/api/settings/telegram/recipients', requireAdmin, actionLimiter, async (req, res) => {
     const body = req.body || {};
     const verified = await verifyTelegramChatTarget(String(body.chatId || ''));
     if (!verified.ok) {
@@ -364,7 +505,7 @@ async function startServer() {
     });
   });
 
-  app.patch('/api/settings/telegram/recipients/:id', (req, res) => {
+  app.patch('/api/settings/telegram/recipients/:id', requireAdmin, (req, res) => {
     const id = String(req.params.id || '').slice(0, 64);
     const body = req.body || {};
     const updated = updateTelegramRecipient(id, {
@@ -383,7 +524,7 @@ async function startServer() {
     });
   });
 
-  app.delete('/api/settings/telegram/recipients/:id', (req, res) => {
+  app.delete('/api/settings/telegram/recipients/:id', requireAdmin, (req, res) => {
     const id = String(req.params.id || '').slice(0, 64);
     const removed = deleteTelegramRecipient(id);
     if (!removed) {
@@ -397,7 +538,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/settings/telegram/discover', async (_req, res) => {
+  app.post('/api/settings/telegram/discover', requireAdmin, actionLimiter, async (_req, res) => {
     try {
       const discovery = await discoverTelegramSubscribers();
       res.setHeader('Cache-Control', 'no-store');
@@ -411,7 +552,7 @@ async function startServer() {
   });
 
   // Smart Money live F&O tape + replay frames
-  app.get('/api/sm/live', async (_req, res) => {
+  app.get('/api/sm/live', requireAccessWhenLocked, async (_req, res) => {
     try {
       const data = await getSmartMoneySnapshot();
       res.setHeader('Cache-Control', 'no-store');
@@ -422,7 +563,7 @@ async function startServer() {
   });
 
   // Sector Map horizon
-  app.get('/api/sector/horizon', async (req, res) => {
+  app.get('/api/sector/horizon', requireAccessWhenLocked, async (req, res) => {
     const raw = String(req.query.range || 'today') as HorizonRange;
     const range: HorizonRange = VALID_RANGES.has(raw) ? raw : 'today';
     try {
@@ -435,7 +576,7 @@ async function startServer() {
   });
 
   // Sector drill-down
-  app.get('/api/sector/detail', async (req, res) => {
+  app.get('/api/sector/detail', requireAccessWhenLocked, async (req, res) => {
     const name = String(req.query.name || 'Bank').trim().slice(0, 40);
     const raw = String(req.query.range || 'today') as HorizonRange;
     const range: HorizonRange = VALID_RANGES.has(raw) ? raw : 'today';
@@ -450,7 +591,7 @@ async function startServer() {
   });
 
   // Interactive Chart + SMC + Swing signals
-  app.get('/api/chart', async (req, res) => {
+  app.get('/api/chart', requireAccessWhenLocked, async (req, res) => {
     const sym = cleanSym(req.query.sym, 'RELIANCE');
     if (!sym) return res.status(400).json({ error: 'Invalid symbol' });
     const rawTf = String(req.query.tf || '1d');
@@ -468,7 +609,7 @@ async function startServer() {
   });
 
   // Real-time live tick for the open chart (Upstox 2-3s or Yahoo 5s)
-  app.get('/api/chart/tick', async (req, res) => {
+  app.get('/api/chart/tick', requireAccessWhenLocked, async (req, res) => {
     const sym = cleanSym(req.query.sym, 'NIFTY');
     if (!sym) return res.status(400).json({ error: 'Invalid symbol' });
     const rawTf = String(req.query.tf || '5m');
@@ -483,7 +624,7 @@ async function startServer() {
   });
 
   // Plain-language company research note
-  app.get('/api/research', async (req, res) => {
+  app.get('/api/research', requireAccessWhenLocked, async (req, res) => {
     const sym = cleanSym(req.query.sym, '');
     if (!sym) return res.status(400).json({ error: 'Invalid symbol' });
     if (sym in YAHOO_INDICES) {
@@ -499,7 +640,7 @@ async function startServer() {
   });
 
   // Swing Lab backtest + live VCP radar
-  app.get('/api/lab/swing', async (_req, res) => {
+  app.get('/api/lab/swing', requireAccessWhenLocked, async (_req, res) => {
     try {
       const data = await getSwingLabSummary();
       res.setHeader('Cache-Control', 'no-store');
@@ -510,7 +651,7 @@ async function startServer() {
   });
 
   // Search stocks & sectors
-  app.get('/api/search', async (req, res) => {
+  app.get('/api/search', requireAccessWhenLocked, async (req, res) => {
     const q = String(req.query.q || '').slice(0, 40);
     try {
       const results = await searchMarket(q);
@@ -521,7 +662,7 @@ async function startServer() {
   });
 
   // Live Option Chain, PCR & Max Pain (Upstox v2)
-  app.get('/api/options/search', async (req, res) => {
+  app.get('/api/options/search', requireAccessWhenLocked, async (req, res) => {
     const q = String(req.query.q || '').slice(0, 40);
     try {
       const results = await searchOptionUnderlyings(q);
@@ -531,7 +672,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/options/chain', async (req, res) => {
+  app.get('/api/options/chain', requireAccessWhenLocked, async (req, res) => {
     const sym = cleanSym(req.query.sym, 'NIFTY');
     if (!sym) return res.status(400).json({ error: 'Invalid underlying symbol' });
     const rawExpiry = req.query.expiry ? String(req.query.expiry).trim() : undefined;
@@ -546,7 +687,7 @@ async function startServer() {
   });
 
   // ATM Straddle Decay & Live Strike ΔOI Pulse
-  app.get('/api/options/straddle', async (req, res) => {
+  app.get('/api/options/straddle', requireAccessWhenLocked, async (req, res) => {
     const sym = cleanSym(req.query.sym, 'NIFTY');
     if (!sym) return res.status(400).json({ error: 'Invalid underlying symbol' });
     const rawExpiry = req.query.expiry ? String(req.query.expiry).trim() : undefined;
@@ -561,7 +702,7 @@ async function startServer() {
   });
 
   // Index Option & Stock Option BUY/SELL Suggestions
-  app.get('/api/options/signals', async (req, res) => {
+  app.get('/api/options/signals', requireAccessWhenLocked, async (req, res) => {
     const force = req.query.refresh === '1';
     try {
       const data = await getOptionBuySellSignals(force);
@@ -573,7 +714,7 @@ async function startServer() {
   });
 
   // 15m Opening Range Breakout (ORB), VWAP Cross & Volume Spike Scanner
-  app.get('/api/scanner/orb', async (req, res) => {
+  app.get('/api/scanner/orb', requireAccessWhenLocked, async (req, res) => {
     const force = req.query.refresh === '1';
     try {
       const data = await getOrbBreakoutScan(force);
@@ -585,7 +726,7 @@ async function startServer() {
   });
 
   // Global Cues, GIFT Nifty, India VIX, FII/DII, Market Regime, Impact News & Event Calendar
-  app.get('/api/pulse', async (req, res) => {
+  app.get('/api/pulse', requireAccessWhenLocked, async (req, res) => {
     const force = req.query.refresh === '1';
     try {
       const data = await getMarketPulse(force);
@@ -597,7 +738,7 @@ async function startServer() {
   });
 
   // 8:55 AM Pre-Market Battle Plan
-  app.get('/api/premarket', async (req, res) => {
+  app.get('/api/premarket', requireAccessWhenLocked, async (req, res) => {
     const force = req.query.refresh === '1';
     try {
       const data = await getPreMarketBattlePlan(force);
@@ -608,7 +749,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/premarket/send-telegram', async (_req, res) => {
+  app.post('/api/premarket/send-telegram', requireAdmin, actionLimiter, async (_req, res) => {
     try {
       const result = await triggerPreMarketBattlePlanTelegram();
       res.status(result.ok ? 200 : 400).json(result);
@@ -617,13 +758,33 @@ async function startServer() {
     }
   });
 
-  // Live Alerts & Telegram Notifier endpoints
-  app.get('/api/alerts', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.json(getAlertsState());
+  // Live Alerts & Telegram Notifier endpoints (redact recipient PII when unauthenticated)
+  const serializeAlertsStateFor = (req: express.Request) => {
+    const state = getAlertsState();
+    if (!isRequestAuthenticated(req)) {
+      return {
+        ...state,
+        telegram: {
+          ...state.telegram,
+          primaryChatIdsCount: 0,
+          activeRecipientsCount: 0,
+          recipients: [],
+          lastError: null,
+        },
+        morning: {
+          ...state.morning,
+          tokenError: null,
+        },
+      };
+    }
+    return state;
+  };
+
+  app.get('/api/alerts', requireAccessWhenLocked, (req, res) => {
+    res.json(serializeAlertsStateFor(req));
   });
 
-  app.post('/api/alerts/rules', (req, res) => {
+  app.post('/api/alerts/rules', requireAccessWhenLocked, (req, res) => {
     const body = req.body || {};
     const sym = cleanSym(body.sym, '');
     if (!sym) return res.status(400).json({ error: 'Enter a valid NSE symbol (e.g. RELIANCE, HAL, NIFTY).' });
@@ -635,17 +796,17 @@ async function startServer() {
     }
     const note = typeof body.note === 'string' ? body.note.slice(0, 120) : '';
     const rule = addCustomAlertRule({ sym, side, condition, targetPrice, note });
-    res.status(201).json({ rule, state: getAlertsState() });
+    res.status(201).json({ rule, state: serializeAlertsStateFor(req) });
   });
 
-  app.delete('/api/alerts/rules/:id', (req, res) => {
+  app.delete('/api/alerts/rules/:id', requireAccessWhenLocked, (req, res) => {
     const id = String(req.params.id || '').slice(0, 64);
     const removed = deleteCustomAlertRule(id);
     if (!removed) return res.status(404).json({ error: 'Alert rule not found' });
-    res.json({ ok: true, state: getAlertsState() });
+    res.json({ ok: true, state: serializeAlertsStateFor(req) });
   });
 
-  app.patch('/api/alerts/config', (req, res) => {
+  app.patch('/api/alerts/config', requireAdmin, (req, res) => {
     const body = req.body || {};
     const updated = updateAlertConfig({
       autoBuySell: typeof body.autoBuySell === 'boolean' ? body.autoBuySell : undefined,
@@ -663,7 +824,7 @@ async function startServer() {
   });
 
   // Post-Market 1-Lot Re-Analysis of Sent Alerts / Notifications
-  app.get('/api/postmarket/analysis', async (req, res) => {
+  app.get('/api/postmarket/analysis', requireAccessWhenLocked, async (req, res) => {
     const scope = req.query.scope === 'all' ? 'all' : 'today';
     const delivery = req.query.delivery === 'all' ? 'all' : 'sent';
     try {
@@ -675,7 +836,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/postmarket/image', async (req, res) => {
+  app.get('/api/postmarket/image', requireAccessWhenLocked, imageLimiter, async (req, res) => {
     const type = req.query.type === 'stock' ? 'stock' : 'summary';
     const label = typeof req.query.label === 'string' ? req.query.label.slice(0, 40) : undefined;
     const delivery = req.query.delivery === 'all' ? 'all' : 'sent';
@@ -692,7 +853,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/postmarket/send-telegram', async (req, res) => {
+  app.post('/api/postmarket/send-telegram', requireAdmin, actionLimiter, async (req, res) => {
     const delivery = req.body?.delivery === 'all' ? 'all' : 'sent';
     try {
       const result = await triggerPostMarketTelegramReport(delivery);
@@ -702,26 +863,26 @@ async function startServer() {
     }
   });
 
-  app.post('/api/alerts/scan', async (_req, res) => {
+  app.post('/api/alerts/scan', requireAccessWhenLocked, actionLimiter, async (req, res) => {
     try {
       const { newAlerts } = await runAlertScan({ manual: true });
-      res.json({ newCount: newAlerts.length, newAlerts, state: getAlertsState() });
+      res.json({ newCount: newAlerts.length, newAlerts, state: serializeAlertsStateFor(req) });
     } catch (err: any) {
       res.status(502).json({ error: err?.message || 'Alert scan failed' });
     }
   });
 
-  app.post('/api/alerts/clear', (_req, res) => {
+  app.post('/api/alerts/clear', requireAdmin, (_req, res) => {
     clearAlertHistory();
     res.json({ ok: true, state: getAlertsState() });
   });
 
-  app.post('/api/alerts/test-telegram', async (_req, res) => {
+  app.post('/api/alerts/test-telegram', requireAdmin, actionLimiter, async (_req, res) => {
     const result = await sendTestTelegramAlert();
     res.status(result.ok ? 200 : 400).json({ ...result, state: getAlertsState() });
   });
 
-  app.post('/api/alerts/morning/check-token', async (req, res) => {
+  app.post('/api/alerts/morning/check-token', requireAdmin, actionLimiter, async (req, res) => {
     const notifyTelegram = req.body?.notifyTelegram !== false;
     try {
       const result = await triggerMorningTokenCheck(notifyTelegram);
@@ -731,7 +892,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/alerts/morning/send-brief', async (_req, res) => {
+  app.post('/api/alerts/morning/send-brief', requireAdmin, actionLimiter, async (_req, res) => {
     try {
       const result = await triggerOpeningBellBrief();
       res.status(result.ok ? 200 : 400).json({ ...result, state: getAlertsState() });

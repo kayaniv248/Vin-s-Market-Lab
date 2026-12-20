@@ -1102,3 +1102,16 @@ export interface OptionStraddlePulseResponse {
   snapshotWindowSec: number | null;
 }
 
+export interface AuthStatusResponse {
+  configured: boolean;
+  needsSetup: boolean;
+  source: 'env' | 'claimed' | 'unconfigured';
+  authenticated: boolean;
+  fullLock: boolean;
+  lockedUntilMs: number | null;
+  minPasswordLength: number;
+  otpAvailable: boolean;
+  otpMaskedTarget: string | null;
+  otpCooldownSec: number;
+  otpPendingExpiresInSec: number;
+}

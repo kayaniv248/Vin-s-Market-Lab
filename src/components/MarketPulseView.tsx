@@ -18,6 +18,7 @@ import type {
   MarketPulseResponse,
   NewsCategoryFilter,
 } from '../types/market';
+import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtPct, moveTone } from '../utils/format';
 import { PreMarketBattlePlanPanel } from './PreMarketBattlePlanPanel';
 
@@ -84,7 +85,7 @@ export function MarketPulseView({ onOpenOptions, onSelectSymbol }: MarketPulseVi
     if (!silent) setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/pulse${force ? '?refresh=1' : ''}`);
+      const res = await authFetch(`/api/pulse${force ? '?refresh=1' : ''}`);
       const json = await res.json();
       if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
       setData(json as MarketPulseResponse);

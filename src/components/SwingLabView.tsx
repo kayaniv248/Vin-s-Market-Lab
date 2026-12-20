@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import type { SwingLabSummary, SwingRadarItem } from '../types/market';
+import { authFetch } from '../utils/auth';
 import { fmtInr, fmtNum, fmtPct, moveTone } from '../utils/format';
 
 interface SwingLabViewProps {
@@ -243,7 +244,7 @@ export function SwingLabView({ onSelectSymbol }: SwingLabViewProps) {
   const load = () => {
     setLoading(true);
     setError(null);
-    fetch('/api/lab/swing')
+    authFetch('/api/lab/swing')
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: SwingLabSummary) => {
         setData(d);

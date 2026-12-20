@@ -9,11 +9,11 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  Send,
   X,
   XCircle,
 } from 'lucide-react';
 import type { PostMarketAnalysisResponse, PostMarketOutcome, PostMarketTradeAudit } from '../types/market';
+import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtInr } from '../utils/format';
 
 interface PostMarketAnalysisPanelProps {
@@ -69,17 +69,18 @@ export function PostMarketAnalysisPanel({
   const [data, setData] = useState<PostMarketAnalysisResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [sendingReport, setSendingReport] = useState(false);
-  const [reportFeedback, setReportFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
   const [showImagePreview, setShowImagePreview] = useState(false);
   const [previewTarget, setPreviewTarget] = useState<'summary' | string>('summary');
   const [previewNonce, setPreviewNonce] = useState(0);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   const loadAnalysis = useCallback(async (targetScope: 'today' | 'all', targetDelivery: 'sent' | 'all') => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/postmarket/analysis?scope=${targetScope}&delivery=${targetDelivery}`);
+      const res = await authFetch(`/api/postmarket/analysis?scope=${targetScope}&delivery=${targetDelivery}`);
       const json = await res.json();
       if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
       setData(json as PostMarketAnalysisResponse);
@@ -94,33 +95,45 @@ export function PostMarketAnalysisPanel({
     loadAnalysis(scope, deliveryFilter);
   }, [scope, deliveryFilter, loadAnalysis]);
 
-  const handleSendTelegramReport = async () => {
-    setSendingReport(true);
-    setReportFeedback(null);
-    try {
-      const res = await fetch('/api/postmarket/send-telegram', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ delivery: deliveryFilter }),
-      });
-      const json = await res.json();
-      if (json.analysis) setData(json.analysis);
-      if (res.ok && json.ok) {
-        const countLabel =
-          json.imagesSent && json.totalImages
-            ? `Sent 1 Summary + ${Math.max(0, json.imagesSent - 1)} individual stock images (${json.imagesSent}/${json.totalImages} delivered) to Telegram!`
-            : 'Complete Post-Market 1-Lot Summary & Stock Images delivered to your Telegram!';
-        setReportFeedback({
-          tone: 'ok',
-          text: countLabel,
-        });
-      } else {
-        setReportFeedback({ tone: 'err', text: json.error || 'Could not send Telegram report.' });
-      }
-    } finally {
-      setSendingReport(false);
+  useEffect(() => {
+    if (!showImagePreview || !data?.summary?.totalAlerts) {
+      setPreviewUrl(null);
+      setPreviewError(null);
+      return;
     }
-  };
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    const url =
+      previewTarget === 'summary'
+        ? `/api/postmarket/image?type=summary&delivery=${deliveryFilter}&v=${previewNonce}`
+        : `/api/postmarket/image?type=stock&label=${encodeURIComponent(previewTarget)}&delivery=${deliveryFilter}&v=${previewNonce}`;
+
+    setPreviewLoading(true);
+    setPreviewError(null);
+    authFetch(url)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.blob();
+      })
+      .then((blob) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
+        setPreviewUrl(objectUrl);
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setPreviewUrl(null);
+        setPreviewError(err?.message || 'Could not load image preview.');
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [showImagePreview, previewTarget, deliveryFilter, previewNonce, data?.summary?.totalAlerts]);
 
   const handleScanAndAnalyze = async () => {
     await onScanNow();
@@ -210,7 +223,7 @@ export function PostMarketAnalysisPanel({
               </h2>
             </div>
             <p className="mt-1.5 text-xs text-[#6b7385]">
-              Ordered by stock/option with exact SL, Target 1 &amp; Target 2 hit times, sideways Re-Entry rows when price returns to Open after SL, per-stock averages, and <strong>4:00 PM IST</strong> Telegram push.
+              Ordered by stock/option with exact SL, Target 1 &amp; Target 2 hit times, sideways Re-Entry rows when price returns to Open after SL, and per-stock averages. Auto-pushes at <strong>4:00 PM IST</strong> (manual send in <strong>Settings → Telegram Bot</strong>).
             </p>
           </div>
 
@@ -247,32 +260,8 @@ export function PostMarketAnalysisPanel({
               <Eye className="h-3.5 w-3.5" />
               {showImagePreview ? 'Hide Image Preview' : 'Preview Images'}
             </button>
-
-            <button
-              type="button"
-              onClick={handleSendTelegramReport}
-              disabled={sendingReport || !s?.totalAlerts}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md bg-[#141a26] px-3.5 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-50 whitespace-nowrap"
-            >
-              <Send className="h-3.5 w-3.5" />
-              {sendingReport
-                ? 'Sending Images…'
-                : s?.uniqueInstruments
-                  ? `Send ${1 + s.uniqueInstruments} Images to Telegram`
-                  : 'Send Images to Telegram'}
-            </button>
           </div>
         </div>
-
-        {reportFeedback && (
-          <p
-            className={`mt-2.5 text-xs font-semibold ${
-              reportFeedback.tone === 'ok' ? 'text-[#1b8a4b]' : 'text-[#c93348]'
-            }`}
-          >
-            {reportFeedback.text}
-          </p>
-        )}
 
         {showImagePreview && s && s.totalAlerts > 0 && (
           <div className="mt-3 border-t border-[#eef1f5] pt-3">
@@ -325,15 +314,21 @@ export function PostMarketAnalysisPanel({
             </div>
 
             <div className="overflow-x-auto rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-2">
-              <img
-                src={
-                  previewTarget === 'summary'
-                    ? `/api/postmarket/image?type=summary&delivery=${deliveryFilter}&v=${previewNonce}`
-                    : `/api/postmarket/image?type=stock&label=${encodeURIComponent(previewTarget)}&delivery=${deliveryFilter}&v=${previewNonce}`
-                }
-                alt={previewTarget === 'summary' ? 'Post-Market 1-Lot Summary PNG' : `${previewTarget} Post-Market Card PNG`}
-                className="mx-auto block h-auto max-w-full rounded"
-              />
+              {previewLoading ? (
+                <div className="flex h-48 items-center justify-center text-xs text-[#6b7385]">
+                  Loading image preview…
+                </div>
+              ) : previewError ? (
+                <div className="flex h-32 items-center justify-center text-xs font-medium text-[#c93348]">
+                  {previewError}
+                </div>
+              ) : previewUrl ? (
+                <img
+                  src={previewUrl}
+                  alt={previewTarget === 'summary' ? 'Post-Market 1-Lot Summary PNG' : `${previewTarget} Post-Market Card PNG`}
+                  className="mx-auto block h-auto max-w-full rounded"
+                />
+              ) : null}
             </div>
           </div>
         )}

@@ -7,6 +7,7 @@ import type {
   OptionStrikeRow,
   OptionUnderlyingItem,
 } from '../types/market';
+import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtInr } from '../utils/format';
 import { getClientPrefs } from '../utils/prefs';
 import { OptionSignalsPanel } from './OptionSignalsPanel';
@@ -130,7 +131,7 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
     const timer = window.setTimeout(async () => {
       setSearching(true);
       try {
-        const res = await fetch(`/api/options/search?q=${encodeURIComponent(customInput.trim())}`);
+        const res = await authFetch(`/api/options/search?q=${encodeURIComponent(customInput.trim())}`);
         if (!res.ok) return;
         const json = await res.json();
         const list = Array.isArray(json?.results) ? json.results : Array.isArray(json?.items) ? json.items : [];
@@ -157,7 +158,7 @@ export function OptionChainView({ onSelectSymbol }: OptionChainViewProps) {
       try {
         const qs = new URLSearchParams({ sym: targetSym });
         if (targetExpiry) qs.set('expiry', targetExpiry);
-        const res = await fetch(`/api/options/chain?${qs.toString()}`);
+        const res = await authFetch(`/api/options/chain?${qs.toString()}`);
         const json = await res.json();
         if (!res.ok) {
           throw new Error(json?.error || `HTTP ${res.status}`);

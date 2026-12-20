@@ -8,7 +8,10 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   Link2,
+  Lock,
   Plus,
   RefreshCw,
   Search,
@@ -22,6 +25,7 @@ import {
 } from 'lucide-react';
 import type {
   AlertsStateResponse,
+  AuthStatusResponse,
   BrokerId,
   BrokerTestResult,
   SettingsStateResponse,
@@ -29,6 +33,7 @@ import type {
   TelegramRecipient,
   TelegramTestResult,
 } from '../types/market';
+import { authFetch, clearAuthSession } from '../utils/auth';
 import { fmtAgo, fmtInr, safeHref } from '../utils/format';
 import {
   type ClientAppPrefs,
@@ -39,13 +44,16 @@ import {
 } from '../utils/prefs';
 import { playAlertChime } from '../utils/sound';
 
-export type SettingsTab = 'broker' | 'telegram' | 'scanners' | 'preferences';
+export type SettingsTab = 'broker' | 'telegram' | 'scanners' | 'preferences' | 'security';
 
 interface SettingsViewProps {
   initialSection?: SettingsTab;
   onSectionChange?: (section: SettingsTab) => void;
   soundEnabled?: boolean;
   onToggleSound?: () => void;
+  authStatus?: AuthStatusResponse | null;
+  onAuthStatusChange?: (status: AuthStatusResponse) => void;
+  onLockNow?: () => void;
   onClientPrefsChange?: (prefs: ClientAppPrefs) => void;
   onSettingsApplied: (settings: SettingsStateResponse) => void;
   onAlertsStateChange: (next: AlertsStateResponse) => void;
@@ -79,6 +87,9 @@ export function SettingsView({
   onSectionChange,
   soundEnabled = true,
   onToggleSound,
+  authStatus,
+  onAuthStatusChange,
+  onLockNow,
   onClientPrefsChange,
   onSettingsApplied,
   onAlertsStateChange,
@@ -97,6 +108,8 @@ export function SettingsView({
   const [checkingToken, setCheckingToken] = useState(false);
   const [sendingBrief, setSendingBrief] = useState(false);
   const [sendingPlan, setSendingPlan] = useState(false);
+  const [sendingPostMarket, setSendingPostMarket] = useState(false);
+  const [postMarketDelivery, setPostMarketDelivery] = useState<'sent' | 'all'>('sent');
   const [tgResult, setTgResult] = useState<TelegramTestResult | null>(null);
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported',
@@ -120,11 +133,20 @@ export function SettingsView({
   const [riskInput, setRiskInput] = useState<string>(() => String(getClientPrefs().riskPct));
   const [prefsSavedFlash, setPrefsSavedFlash] = useState(false);
 
+  // Security & Access controls
+  const [savingFullLock, setSavingFullLock] = useState(false);
+  const [secMsg, setSecMsg] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [curPwd, setCurPwd] = useState('');
+  const [nextPwd, setNextPwd] = useState('');
+  const [confirmNextPwd, setConfirmNextPwd] = useState('');
+  const [showSecPwd, setShowSecPwd] = useState(false);
+  const [changingPwd, setChangingPwd] = useState(false);
+
   const loadSettings = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/settings');
+      const res = await authFetch('/api/settings');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json: SettingsStateResponse = await res.json();
       setData(json);
@@ -166,7 +188,7 @@ export function SettingsView({
     if (patch.activeBroker) setSavingBroker(patch.activeBroker);
     setBrokerTestResult(null);
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
@@ -188,7 +210,7 @@ export function SettingsView({
     setTestingBroker(brokerId);
     setBrokerTestResult(null);
     try {
-      const res = await fetch('/api/settings/broker/test', {
+      const res = await authFetch('/api/settings/broker/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ broker: brokerId }),
@@ -217,7 +239,7 @@ export function SettingsView({
   };
 
   const updateAlertPrefs = async (patch: Record<string, unknown>) => {
-    const res = await fetch('/api/alerts/config', {
+    const res = await authFetch('/api/alerts/config', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -237,7 +259,7 @@ export function SettingsView({
     else setTestingTg(true);
     setTgResult(null);
     try {
-      const res = await fetch('/api/settings/telegram/test', {
+      const res = await authFetch('/api/settings/telegram/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(chatId ? { mode, chatId } : { mode }),
@@ -275,7 +297,7 @@ export function SettingsView({
     }
     setAddingRecipient(true);
     try {
-      const res = await fetch('/api/settings/telegram/recipients', {
+      const res = await authFetch('/api/settings/telegram/recipients', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chatId, label, type: preset?.type }),
@@ -309,7 +331,7 @@ export function SettingsView({
   const handleToggleRecipient = async (r: TelegramRecipient) => {
     setRecipientFormMsg(null);
     try {
-      const res = await fetch(`/api/settings/telegram/recipients/${encodeURIComponent(r.id)}`, {
+      const res = await authFetch(`/api/settings/telegram/recipients/${encodeURIComponent(r.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ active: !r.active }),
@@ -327,7 +349,7 @@ export function SettingsView({
   const handleDeleteRecipient = async (r: TelegramRecipient) => {
     setRecipientFormMsg(null);
     try {
-      const res = await fetch(`/api/settings/telegram/recipients/${encodeURIComponent(r.id)}`, {
+      const res = await authFetch(`/api/settings/telegram/recipients/${encodeURIComponent(r.id)}`, {
         method: 'DELETE',
       });
       const json = await res.json();
@@ -347,7 +369,7 @@ export function SettingsView({
     setDiscoveringTg(true);
     setDiscoverMsg(null);
     try {
-      const res = await fetch('/api/settings/telegram/discover', { method: 'POST' });
+      const res = await authFetch('/api/settings/telegram/discover', { method: 'POST' });
       const json = await res.json();
       if (json.state) setData(json.state);
       setDiscoveredChats(Array.isArray(json.chats) ? json.chats : []);
@@ -363,7 +385,7 @@ export function SettingsView({
     setCheckingToken(true);
     setTgResult(null);
     try {
-      const res = await fetch('/api/alerts/morning/check-token', {
+      const res = await authFetch('/api/alerts/morning/check-token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ notifyTelegram: true }),
@@ -399,7 +421,7 @@ export function SettingsView({
     setSendingBrief(true);
     setTgResult(null);
     try {
-      const res = await fetch('/api/alerts/morning/send-brief', { method: 'POST' });
+      const res = await authFetch('/api/alerts/morning/send-brief', { method: 'POST' });
       const json = await res.json();
       if (json.state) onAlertsStateChange(json.state);
       await loadSettings();
@@ -427,7 +449,7 @@ export function SettingsView({
     setSendingPlan(true);
     setTgResult(null);
     try {
-      const res = await fetch('/api/premarket/send-telegram', { method: 'POST' });
+      const res = await authFetch('/api/premarket/send-telegram', { method: 'POST' });
       const json = await res.json();
       setTgResult({
         ok: Boolean(res.ok && json.ok),
@@ -446,6 +468,40 @@ export function SettingsView({
       });
     } finally {
       setSendingPlan(false);
+    }
+  };
+
+  const handleSendPostMarketNow = async () => {
+    setSendingPostMarket(true);
+    setTgResult(null);
+    try {
+      const res = await authFetch('/api/postmarket/send-telegram', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delivery: postMarketDelivery }),
+      });
+      const json = await res.json().catch(() => ({}));
+      const countLabel =
+        json.imagesSent && json.totalImages
+          ? `Sent 1 Summary + ${Math.max(0, json.imagesSent - 1)} stock images (${json.imagesSent}/${json.totalImages} delivered) to Telegram.`
+          : 'Complete Post-Market 1-Lot Summary & Stock Images pushed to Telegram.';
+      setTgResult({
+        ok: Boolean(res.ok && json.ok),
+        botUsername: data?.telegram.botUsername || null,
+        botName: null,
+        message: res.ok && json.ok ? countLabel : json.error || 'Could not send Post-Market images.',
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err: any) {
+      setTgResult({
+        ok: false,
+        botUsername: null,
+        botName: null,
+        message: err?.message || 'Could not send Post-Market images.',
+        checkedAt: new Date().toISOString(),
+      });
+    } finally {
+      setSendingPostMarket(false);
     }
   };
 
@@ -502,11 +558,83 @@ export function SettingsView({
     data.alertsConfig.autoSwing,
   ].filter(Boolean).length;
 
+  const handleToggleFullLock = async () => {
+    if (!authStatus) return;
+    setSavingFullLock(true);
+    setSecMsg(null);
+    try {
+      const res = await authFetch('/api/auth/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fullLock: !authStatus.fullLock }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSecMsg({ tone: 'err', text: json?.error || 'Could not update Full App Lock.' });
+        return;
+      }
+      if (json.status) onAuthStatusChange?.(json.status);
+      setSecMsg({
+        tone: 'ok',
+        text: json.status?.fullLock
+          ? 'Full App Lock enabled. Visitors must unlock before viewing market data.'
+          : 'Full App Lock disabled. Market charts stay read-only while Settings & Telegram stay locked.',
+      });
+    } catch {
+      setSecMsg({ tone: 'err', text: 'Could not reach the server.' });
+    } finally {
+      setSavingFullLock(false);
+    }
+  };
+
+  const handleChangeAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSecMsg(null);
+    const minLen = authStatus?.minPasswordLength || 8;
+    if (!curPwd) {
+      setSecMsg({ tone: 'err', text: 'Enter your current admin password.' });
+      return;
+    }
+    if (nextPwd.length < minLen) {
+      setSecMsg({ tone: 'err', text: `New password must be at least ${minLen} characters.` });
+      return;
+    }
+    if (nextPwd !== confirmNextPwd) {
+      setSecMsg({ tone: 'err', text: 'New passwords do not match.' });
+      return;
+    }
+    setChangingPwd(true);
+    try {
+      const res = await authFetch('/api/auth/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentPassword: curPwd, newPassword: nextPwd }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSecMsg({ tone: 'err', text: json?.error || 'Could not update admin password.' });
+        return;
+      }
+      setCurPwd('');
+      setNextPwd('');
+      setConfirmNextPwd('');
+      if (json.passwordChanged) {
+        clearAuthSession(json.status || null);
+        if (json.status) onAuthStatusChange?.(json.status);
+      }
+    } catch {
+      setSecMsg({ tone: 'err', text: 'Could not reach the server.' });
+    } finally {
+      setChangingPwd(false);
+    }
+  };
+
   const settingsTabs: { id: SettingsTab; label: string; icon: typeof SlidersHorizontal }[] = [
     { id: 'broker', label: 'Broker & Feed', icon: SlidersHorizontal },
     { id: 'telegram', label: 'Telegram Bot', icon: Bot },
     { id: 'scanners', label: 'Scanners & Schedule', icon: Clock },
     { id: 'preferences', label: 'App & Risk', icon: Calculator },
+    { id: 'security', label: 'Security', icon: ShieldCheck },
   ];
 
   return (
@@ -1044,11 +1172,42 @@ export function SettingsView({
                 type="button"
                 onClick={handleSendBattlePlanNow}
                 disabled={sendingPlan}
-                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3.5 py-2 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60 sm:col-span-2"
+                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3.5 py-2 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60"
               >
                 <Send className="h-3.5 w-3.5 text-[#d97706]" />
                 {sendingPlan ? 'Sending Battle Plan…' : 'Push 8:55 AM Pre-Market Battle Plan'}
               </button>
+
+              <div className="flex flex-col gap-1.5 sm:col-span-2 sm:flex-row sm:items-center">
+                <button
+                  type="button"
+                  onClick={handleSendPostMarketNow}
+                  disabled={sendingPostMarket}
+                  className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-md bg-[#141a26] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  {sendingPostMarket ? 'Sending Post-Market Images…' : 'Push Post-Market Images to Telegram'}
+                </button>
+                <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5 shrink-0">
+                  {([
+                    ['sent', 'Sent Only'],
+                    ['all', 'All Logged'],
+                  ] as const).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setPostMarketDelivery(val)}
+                      className={`min-h-[34px] rounded px-2.5 text-[11px] font-semibold whitespace-nowrap ${
+                        postMarketDelivery === val
+                          ? 'bg-white text-[#141a26] shadow-xs'
+                          : 'text-[#6b7385] hover:text-[#141a26]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
             {tgResult && (
@@ -1707,6 +1866,197 @@ export function SettingsView({
                 )}
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: SECURITY & ACCESS */}
+      {section === 'security' && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          {/* Left 7 Columns: Access Protection Controls */}
+          <div className="rounded-lg border border-[#d9dee6] bg-white p-4 lg:col-span-7">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[#eef1f5] pb-2.5">
+              <div>
+                <h2 className="font-display text-xl font-bold text-[#141a26]">Access &amp; Lock Controls</h2>
+                <p className="text-xs text-[#6b7385]">
+                  Keep broker credentials, Telegram lists, and broadcast actions locked behind your admin password
+                </p>
+              </div>
+              <span className="font-mono text-[11px] font-semibold text-[#1b8a4b]">
+                {authStatus?.source === 'env' ? 'APP_ADMIN_PASSWORD Secret' : 'Saved Admin Password'}
+              </span>
+            </div>
+
+            <div className="divide-y divide-[#eef1f5]">
+              {/* Primary Telegram OTP Status */}
+              <div className="flex flex-col gap-2 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-bold text-[#141a26]">Primary Telegram OTP</div>
+                  <p className="mt-0.5 text-[11px] text-[#6b7385]">
+                    {authStatus?.otpAvailable
+                      ? `Single-use 6-digit login codes send strictly to your primary TELEGRAM_CHAT_ID (${authStatus.otpMaskedTarget || '••••'}) — never to broadcast subscribers.`
+                      : 'Add TELEGRAM_BOT_TOKEN and your primary TELEGRAM_CHAT_ID in Settings → Secrets to authorize with OTP on Telegram.'}
+                  </p>
+                </div>
+                <span
+                  className={`font-mono text-[11px] font-bold whitespace-nowrap shrink-0 ${
+                    authStatus?.otpAvailable ? 'text-[#1b8a4b]' : 'text-[#d97706]'
+                  }`}
+                >
+                  {authStatus?.otpAvailable ? `Active (${authStatus.otpMaskedTarget || '••••'})` : 'Secrets Needed'}
+                </span>
+              </div>
+
+              {/* Full App Lock Toggle */}
+              <div className="flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-bold text-[#141a26]">Full App Lock</div>
+                  <p className="mt-0.5 text-[11px] text-[#6b7385]">
+                    {authStatus?.fullLock
+                      ? 'On — Market charts, Option Chain, Alerts, and PNG previews all require unlocking first.'
+                      : 'Off — Visitors can browse read-only charts while Settings, Telegram recipients, and actions stay protected.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingFullLock}
+                  onClick={handleToggleFullLock}
+                  className={`inline-flex min-h-[38px] items-center justify-center rounded-md px-3.5 text-xs font-semibold whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                    authStatus?.fullLock
+                      ? 'border border-[#1b8a4b] bg-[#ebf7f0] text-[#145d34]'
+                      : 'border border-[#d9dee6] bg-white text-[#141a26] hover:border-[#141a26]'
+                  }`}
+                >
+                  {savingFullLock ? 'Saving…' : authStatus?.fullLock ? 'Full Lock: On' : 'Full Lock: Off'}
+                </button>
+              </div>
+
+              {/* Lock Current Session */}
+              {onLockNow && (
+                <div className="flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-bold text-[#141a26]">Current Admin Session</div>
+                    <p className="mt-0.5 text-[11px] text-[#6b7385]">
+                      Your unlock token stays in memory only (12-hour limit) and clears immediately on refresh or lock.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onLockNow}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3.5 text-xs font-semibold text-[#141a26] hover:border-[#c93348] hover:text-[#c93348] whitespace-nowrap shrink-0"
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                    Lock Session Now
+                  </button>
+                </div>
+              )}
+
+              {/* Password Management */}
+              <div className="py-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-[#141a26]">Admin Password</div>
+                  <span className="font-mono text-[10.5px] text-[#6b7385]">
+                    {authStatus?.source === 'env'
+                      ? 'Managed by environment secret'
+                      : authStatus?.source === 'unconfigured'
+                        ? 'Optional backup method'
+                        : 'Minimum 8 characters'}
+                  </span>
+                </div>
+
+                {authStatus?.source === 'env' ? (
+                  <p className="mt-1.5 rounded-md border border-[#dbe7fe] bg-[#eef4ff] px-3 py-2 text-[11px] text-[#1e40af]">
+                    Your password is controlled by <strong className="font-mono">APP_ADMIN_PASSWORD</strong> in Settings → Secrets. Update that secret and restart the app whenever you want to rotate it.
+                  </p>
+                ) : authStatus?.source === 'unconfigured' ? (
+                  <p className="mt-1.5 rounded-md border border-[#eef1f5] bg-[#f8f9fb] px-3 py-2 text-[11px] text-[#525b6e]">
+                    You are authorized via Primary Telegram OTP. You can optionally set a backup password anytime from the <strong>Password</strong> tab on the unlock screen or via <strong className="font-mono">APP_ADMIN_PASSWORD</strong> in Settings → Secrets.
+                  </p>
+                ) : (
+                  <form onSubmit={handleChangeAdminPassword} className="mt-3 space-y-2.5">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <input
+                        type={showSecPwd ? 'text' : 'password'}
+                        value={curPwd}
+                        onChange={(e) => setCurPwd(e.target.value)}
+                        autoComplete="current-password"
+                        placeholder="Current password"
+                        className="h-9 rounded-md border border-[#d9dee6] bg-[#f8f9fb] px-3 text-xs text-[#141a26] placeholder:text-[#8a93a6] focus:border-[#141a26] focus:bg-white focus:outline-none"
+                      />
+                      <input
+                        type={showSecPwd ? 'text' : 'password'}
+                        value={nextPwd}
+                        onChange={(e) => setNextPwd(e.target.value)}
+                        autoComplete="new-password"
+                        placeholder="New password"
+                        className="h-9 rounded-md border border-[#d9dee6] bg-[#f8f9fb] px-3 text-xs text-[#141a26] placeholder:text-[#8a93a6] focus:border-[#141a26] focus:bg-white focus:outline-none"
+                      />
+                      <input
+                        type={showSecPwd ? 'text' : 'password'}
+                        value={confirmNextPwd}
+                        onChange={(e) => setConfirmNextPwd(e.target.value)}
+                        autoComplete="new-password"
+                        placeholder="Confirm new password"
+                        className="h-9 rounded-md border border-[#d9dee6] bg-[#f8f9fb] px-3 text-xs text-[#141a26] placeholder:text-[#8a93a6] focus:border-[#141a26] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowSecPwd((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#525b6e] hover:text-[#141a26]"
+                      >
+                        {showSecPwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        {showSecPwd ? 'Hide passwords' : 'Show passwords'}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={changingPwd}
+                        className="min-h-[36px] rounded-md bg-[#141a26] px-4 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60"
+                      >
+                        {changingPwd ? 'Updating…' : 'Update Password'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {secMsg && (
+                  <p
+                    className={`mt-2.5 text-xs font-semibold ${
+                      secMsg.tone === 'ok' ? 'text-[#1b8a4b]' : 'text-[#c93348]'
+                    }`}
+                  >
+                    {secMsg.text}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Right 5 Columns: Active Safeguards Summary */}
+          <div className="rounded-lg border border-[#d9dee6] bg-white p-4 lg:col-span-5">
+            <div className="border-b border-[#eef1f5] pb-2.5">
+              <h2 className="font-display text-xl font-bold text-[#141a26]">Active Safeguards</h2>
+              <p className="text-xs text-[#6b7385]">Built-in protections running automatically on the server</p>
+            </div>
+            <ul className="mt-3 divide-y divide-[#eef1f5] text-xs">
+              {[
+                ['Primary Telegram OTP', 'Single-use 6-digit codes expire in 5 minutes, send only to your primary TELEGRAM_CHAT_ID, and are invalidated after use or 5 wrong tries.'],
+                ['Protected admin controls', 'Broker switches, Telegram recipient lists, test pings, and manual broadcasts require an unlocked session.'],
+                ['Private recipient redaction', 'Telegram chat IDs and names stay hidden from unauthenticated alert feeds.'],
+                ['Sign-in lockout', '5 failed unlock attempts temporarily pause sign-in for 15 minutes.'],
+                ['Request rate limits', 'Per-IP limits protect OTP sending, login, live market feeds, image rendering, and broadcast routes.'],
+                ['Browser & origin defenses', 'Same-origin verification on changes, strict security headers, and non-cached API responses.'],
+              ].map(([title, desc]) => (
+                <li key={title} className="flex items-start gap-2.5 py-2.5">
+                  <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#1b8a4b]" />
+                  <div>
+                    <div className="font-semibold text-[#141a26]">{title}</div>
+                    <p className="mt-0.5 text-[11px] text-[#6b7385]">{desc}</p>
+                  </div>
+                </li>
+              ))}
+            </ul>
           </div>
         </div>
       )}

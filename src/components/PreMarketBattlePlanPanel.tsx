@@ -8,6 +8,7 @@ import {
   Sunrise,
 } from 'lucide-react';
 import type { PreMarketBattlePlanResponse, PreMarketMoverItem } from '../types/market';
+import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtInr, fmtPct, fmtVol, moveTone, safeHref } from '../utils/format';
 
 interface PreMarketBattlePlanPanelProps {
@@ -116,7 +117,7 @@ export function PreMarketBattlePlanPanel({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/premarket${force ? '?refresh=1' : ''}`);
+      const res = await authFetch(`/api/premarket${force ? '?refresh=1' : ''}`);
       const json = await res.json();
       if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
       setData(json as PreMarketBattlePlanResponse);
@@ -135,7 +136,7 @@ export function PreMarketBattlePlanPanel({
     setSendingTg(true);
     setTgMsg(null);
     try {
-      const res = await fetch('/api/premarket/send-telegram', { method: 'POST' });
+      const res = await authFetch('/api/premarket/send-telegram', { method: 'POST' });
       const json = await res.json();
       if (res.ok && json.ok) {
         setTgMsg({ ok: true, text: '8:55 AM Battle Plan sent to your Telegram!' });

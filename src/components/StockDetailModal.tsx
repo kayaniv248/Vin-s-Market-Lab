@@ -15,6 +15,7 @@ import {
 } from 'lightweight-charts';
 import { Bell, Calculator, ExternalLink, X } from 'lucide-react';
 import type { AlertSide, BrokerId, ChartResponse, ResearchNoteResponse } from '../types/market';
+import { authFetch } from '../utils/auth';
 import { brokerDisplayName, fmtAgo, fmtInr, fmtNum, fmtPct, moveTone, safeHref } from '../utils/format';
 import { RiskCalculator } from './RiskCalculator';
 
@@ -113,7 +114,7 @@ export function StockDetailModal({
       params.set('strat', strat);
       params.set('exit', exitMode);
     }
-    fetch(`/api/chart?${params.toString()}`)
+    authFetch(`/api/chart?${params.toString()}`)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: ChartResponse) => {
         if (!active) return;
@@ -139,7 +140,7 @@ export function StockDetailModal({
     }
     let active = true;
     setResearchLoading(true);
-    fetch(`/api/research?sym=${encodeURIComponent(sym)}`)
+    authFetch(`/api/research?sym=${encodeURIComponent(sym)}`)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: ResearchNoteResponse) => {
         if (!active) return;
@@ -380,7 +381,7 @@ export function StockDetailModal({
     const intervalMs = chartData.source && chartData.source !== 'yahoo' ? 3000 : 8000;
 
     const pollTick = () => {
-      fetch(`/api/chart/tick?sym=${encodeURIComponent(sym)}&tf=${encodeURIComponent(tf)}`)
+      authFetch(`/api/chart/tick?sym=${encodeURIComponent(sym)}&tf=${encodeURIComponent(tf)}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((tick) => {
           if (!active || !tick) return;
@@ -499,7 +500,7 @@ export function StockDetailModal({
                 setAlertStatus('Enter a valid ₹ price.');
                 return;
               }
-              const res = await fetch('/api/alerts/rules', {
+              const res = await authFetch('/api/alerts/rules', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
