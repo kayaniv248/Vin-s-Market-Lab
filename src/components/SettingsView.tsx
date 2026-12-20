@@ -81,6 +81,15 @@ const STRIKE_WINDOW_OPTIONS: { val: StrikeWindowPref; label: string }[] = [
   { val: 15, label: 'ATM ±15' },
   { val: 999, label: 'All Strikes' },
 ];
+const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+function formatIst12h(hhmm?: string, fallback = '09:00'): string {
+  const safe = hhmm && HHMM_RE.test(hhmm) ? hhmm : fallback;
+  const [hStr, mStr] = safe.split(':');
+  const h = Number(hStr);
+  const suffix = h >= 12 ? 'PM' : 'AM';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${mStr} ${suffix}`;
+}
 
 export function SettingsView({
   initialSection = 'broker',
@@ -110,12 +119,15 @@ export function SettingsView({
   const [sendingPlan, setSendingPlan] = useState(false);
   const [sendingPostMarket, setSendingPostMarket] = useState(false);
   const [postMarketDelivery, setPostMarketDelivery] = useState<'sent' | 'all'>('sent');
+  const [clearingAlerts, setClearingAlerts] = useState(false);
+  const [clearAlertsMsg, setClearAlertsMsg] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
   const [tgResult, setTgResult] = useState<TelegramTestResult | null>(null);
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported',
   );
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [scheduleSavedKey, setScheduleSavedKey] = useState<string | null>(null);
 
   // Multi-user Telegram recipients & discovery
   const [newChatId, setNewChatId] = useState('');
@@ -238,7 +250,7 @@ export function SettingsView({
     }
   };
 
-  const updateAlertPrefs = async (patch: Record<string, unknown>) => {
+  const updateAlertPrefs = async (patch: Record<string, unknown>): Promise<boolean> => {
     const res = await authFetch('/api/alerts/config', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -250,6 +262,27 @@ export function SettingsView({
         onAlertsStateChange(json.state);
         await loadSettings();
       }
+      return true;
+    }
+    return false;
+  };
+
+  const handleScheduleTimeChange = async (
+    timeKey:
+      | 'preMarketBattlePlanTime'
+      | 'morningTokenCheckTime'
+      | 'morningBriefTime'
+      | 'postMarketReportTime',
+    value: string,
+  ) => {
+    if (!HHMM_RE.test(value)) return;
+    if (data?.alertsConfig?.[timeKey] === value) return;
+    const ok = await updateAlertPrefs({ [timeKey]: value });
+    if (ok) {
+      setScheduleSavedKey(timeKey);
+      window.setTimeout(() => {
+        setScheduleSavedKey((curr) => (curr === timeKey ? null : curr));
+      }, 2200);
     }
   };
 
@@ -455,7 +488,7 @@ export function SettingsView({
         ok: Boolean(res.ok && json.ok),
         botUsername: data?.telegram.botUsername || null,
         botName: null,
-        message: res.ok && json.ok ? '8:55 AM Pre-Market Battle Plan pushed to your Telegram.' : json.error || 'Could not send Battle Plan.',
+        message: res.ok && json.ok ? 'Pre-Market Battle Plan pushed to your Telegram.' : json.error || 'Could not send Battle Plan.',
         checkedAt: new Date().toISOString(),
       });
     } catch (err: any) {
@@ -502,6 +535,25 @@ export function SettingsView({
       });
     } finally {
       setSendingPostMarket(false);
+    }
+  };
+
+  const handleClearAlertHistory = async () => {
+    setClearingAlerts(true);
+    setClearAlertsMsg(null);
+    try {
+      const res = await authFetch('/api/alerts/clear', { method: 'POST' });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setClearAlertsMsg({ tone: 'err', text: json?.error || 'Could not clear alert history.' });
+        return;
+      }
+      if (json.state) onAlertsStateChange(json.state);
+      setClearAlertsMsg({ tone: 'ok', text: 'Triggered alert history cleared.' });
+    } catch {
+      setClearAlertsMsg({ tone: 'err', text: 'Could not reach the server.' });
+    } finally {
+      setClearingAlerts(false);
     }
   };
 
@@ -1175,7 +1227,7 @@ export function SettingsView({
                 className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3.5 py-2 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60"
               >
                 <Send className="h-3.5 w-3.5 text-[#d97706]" />
-                {sendingPlan ? 'Sending Battle Plan…' : 'Push 8:55 AM Pre-Market Battle Plan'}
+                {sendingPlan ? 'Sending Battle Plan…' : `Push ${formatIst12h(data.alertsConfig.preMarketBattlePlanTime, '08:55')} Battle Plan`}
               </button>
 
               <div className="flex flex-col gap-1.5 sm:col-span-2 sm:flex-row sm:items-center">
@@ -1225,7 +1277,7 @@ export function SettingsView({
               <ol className="mt-1.5 list-decimal space-y-1 pl-4 text-[11.5px] leading-relaxed text-[#525b6e]">
                 <li>Share your bot link (<strong className="text-[#141a26]">{data.telegram.botUsername || '@YourBot'}</strong>) so each user taps <strong className="text-[#141a26]">Start</strong>, or add your bot as Admin to a Telegram Group/Channel.</li>
                 <li>Click <strong className="text-[#141a26]">Detect Users Who Messaged Bot</strong> below to add them in one tap — or paste their Chat ID directly.</li>
-                <li>Every live trade signal, Opening Brief, and 4:00 PM Post-Market Scorecard broadcasts to all active recipients simultaneously.</li>
+                <li>Every live trade signal, Pre-Market Battle Plan, Opening Brief, and Post-Market Scorecard broadcasts to all active recipients on your IST schedule.</li>
               </ol>
             </div>
           </div>
@@ -1239,7 +1291,7 @@ export function SettingsView({
                   Multi-User Broadcast Recipients
                 </h2>
                 <p className="text-xs text-[#6b7385]">
-                  Broadcasting every alert &amp; 4:00 PM table to{' '}
+                  Broadcasting every alert &amp; scheduled report to{' '}
                   <strong className="font-mono text-[#141a26] tabular-nums">
                     {data.telegram.activeRecipientsCount}
                   </strong>{' '}
@@ -1543,7 +1595,7 @@ export function SettingsView({
             <div className="border-b border-[#eef1f5] pb-2.5">
               <h2 className="font-display text-xl font-bold text-[#141a26]">Daily IST Schedule</h2>
               <p className="text-xs text-[#6b7385]">
-                Automated pre-open checks and end-of-day Telegram summaries
+                Customize weekday (Mon–Fri) auto-send times in IST (24-hour). Changes save immediately.
               </p>
             </div>
 
@@ -1551,43 +1603,84 @@ export function SettingsView({
               {(
                 [
                   {
+                    key: 'preMarketBattlePlan',
+                    timeKey: 'preMarketBattlePlanTime',
+                    defaultTime: '08:55',
+                    title: 'Pre-Market Battle Plan',
+                    desc: 'Opening bias, GIFT Nifty cue, key index levels, sector setups, and day-plan sent before the bell.',
+                  },
+                  {
                     key: 'morningTokenCheck',
-                    title: '9:00 AM IST · Active Broker Token Health Ping',
+                    timeKey: 'morningTokenCheckTime',
+                    defaultTime: '09:00',
+                    title: 'Active Broker Token Health Ping',
                     desc: `Tests ${selectedBroker.name} credentials before market open and warns if expired.`,
                   },
                   {
                     key: 'morningBrief',
-                    title: '9:16 AM IST · Opening Bell Market Brief',
+                    timeKey: 'morningBriefTime',
+                    defaultTime: '09:16',
+                    title: 'Opening Bell Market Brief',
                     desc: 'Indices, GIFT Nifty, India VIX, FII/DII cash flows, PCR walls, and top gap movers.',
                   },
                   {
                     key: 'postMarketReport',
-                    title: '4:00 PM IST · Post-Market 1-Lot Tabular Scorecard',
-                    desc: 'Audits every recommended Stock & Option on 1 lot with SL, T1 & T2 hit times and sends full tables to Telegram.',
+                    timeKey: 'postMarketReportTime',
+                    defaultTime: '16:00',
+                    title: 'Post-Market 1-Lot Images (Summary + Stocks)',
+                    desc: 'Audits every recommended Stock & Option on 1 lot with SL, T1 & T2 hit times and sends full image cards.',
                   },
                 ] as const
               ).map((item) => {
                 const enabled = Boolean(data.alertsConfig[item.key]);
+                const timeValue = data.alertsConfig[item.timeKey] || item.defaultTime;
+                const justSaved = scheduleSavedKey === item.timeKey;
                 return (
-                  <div key={item.key} className="flex items-center justify-between gap-3 py-3">
+                  <div key={item.key} className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0 flex-1">
-                      <div className="text-xs font-bold text-[#141a26]">{item.title}</div>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-bold text-[#141a26]">
+                        <span>{item.title}</span>
+                        <span className="font-mono text-[11px] font-semibold text-[#525b6e]">
+                          {formatIst12h(timeValue, item.defaultTime)} IST
+                        </span>
+                        {justSaved && (
+                          <span className="inline-flex items-center gap-0.5 text-[10.5px] font-semibold text-[#17603a]">
+                            <Check className="h-3 w-3" />
+                            Saved
+                          </span>
+                        )}
+                      </div>
                       <p className="mt-0.5 text-[11px] text-[#6b7385]">{item.desc}</p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => updateAlertPrefs({ [item.key]: !enabled })}
-                      className={`min-h-[38px] rounded-md border px-3 text-xs font-semibold whitespace-nowrap shrink-0 ${
-                        enabled
-                          ? 'border-[#b7e0c6] bg-[#e8f6ee] text-[#17603a]'
-                          : 'border-[#d9dee6] bg-[#f8f9fb] text-[#6b7385]'
-                      }`}
-                    >
-                      {enabled ? 'Active' : 'Paused'}
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        type="time"
+                        aria-label={`${item.title} time (IST)`}
+                        value={timeValue}
+                        onChange={(e) => handleScheduleTimeChange(item.timeKey, e.target.value)}
+                        className="min-h-[38px] rounded-md border border-[#d9dee6] bg-[#f8f9fb] px-2 font-mono text-xs font-semibold text-[#141a26] focus:border-[#141a26] focus:bg-white focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => updateAlertPrefs({ [item.key]: !enabled })}
+                        className={`min-h-[38px] rounded-md border px-3 text-xs font-semibold whitespace-nowrap shrink-0 ${
+                          enabled
+                            ? 'border-[#b7e0c6] bg-[#e8f6ee] text-[#17603a]'
+                            : 'border-[#d9dee6] bg-[#f8f9fb] text-[#6b7385]'
+                        }`}
+                      >
+                        {enabled ? 'Active' : 'Paused'}
+                      </button>
+                    </div>
                   </div>
                 );
               })}
+            </div>
+
+            <div className="mt-2 rounded-md border border-[#eef1f5] bg-[#f8f9fb] px-3 py-2 text-[11px] leading-relaxed text-[#525b6e]">
+              <strong className="text-[#141a26]">Live Intraday Alerts:</strong> Enabled trade, option, ORB, swing, and custom alerts auto-scan every{' '}
+              <strong className="font-mono text-[#141a26]">10s</strong> during{' '}
+              <strong className="font-mono text-[#141a26]">09:00–15:30 IST</strong> (Mon–Fri) with a 30-min per-symbol cooldown.
             </div>
 
             {/* Schedule Diagnostics Readout */}
@@ -1615,6 +1708,30 @@ export function SettingsView({
                 <span className="font-mono text-[#141a26] tabular-nums">
                   {data.morning.lastBriefSentAt ? fmtAgo(data.morning.lastBriefSentAt) : 'Pending'}
                 </span>
+              </div>
+              <div className="flex items-center justify-between gap-3 pt-3">
+                <div className="min-w-0">
+                  <div className="font-semibold text-[#141a26]">Clear Alert History</div>
+                  <p className="text-[11px] text-[#6b7385]">Removes triggered alert logs from the Alerts feed.</p>
+                  {clearAlertsMsg && (
+                    <p
+                      className={`mt-1 text-[11px] font-semibold ${
+                        clearAlertsMsg.tone === 'ok' ? 'text-[#1b8a4b]' : 'text-[#c93348]'
+                      }`}
+                    >
+                      {clearAlertsMsg.text}
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleClearAlertHistory}
+                  disabled={clearingAlerts}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#525b6e] hover:border-[#c93348] hover:text-[#c93348] disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {clearingAlerts ? 'Clearing…' : 'Clear History'}
+                </button>
               </div>
             </div>
           </div>

@@ -239,10 +239,33 @@ export async function sendOpeningBellBrief(
 }
 
 let schedulerStarted = false;
+let lastBattlePlanKey: string | null = null;
+let lastTokenPingKey: string | null = null;
+let lastBriefKey: string | null = null;
+
+function parseHhMmToMins(raw: string | undefined, fallbackMins: number): { mins: number; label: string } {
+  const s = String(raw || '').trim();
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(s);
+  if (!m) {
+    const h = Math.floor(fallbackMins / 60);
+    const min = fallbackMins % 60;
+    return { mins: fallbackMins, label: `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}` };
+  }
+  return { mins: Number(m[1]) * 60 + Number(m[2]), label: `${m[1]}:${m[2]}` };
+}
 
 export function startMorningScheduler(
-  getFlags: () => { morningTokenCheck: boolean; morningBrief: boolean; telegramEnabled: boolean },
-  sendTelegram: (html: string) => Promise<{ ok: boolean; error?: string }>
+  getFlags: () => {
+    preMarketBattlePlan: boolean;
+    preMarketBattlePlanTime: string;
+    morningTokenCheck: boolean;
+    morningTokenCheckTime: string;
+    morningBrief: boolean;
+    morningBriefTime: string;
+    telegramEnabled: boolean;
+  },
+  sendTelegram: (html: string) => Promise<{ ok: boolean; error?: string }>,
+  sendBattlePlan?: () => Promise<{ ok: boolean; error?: string }>
 ) {
   if (schedulerStarted) return;
   schedulerStarted = true;
@@ -258,16 +281,36 @@ export function startMorningScheduler(
     const flags = getFlags();
     if (!flags.telegramEnabled) return;
 
-    // 09:00 - 09:04 IST: Daily Upstox Token Expiry Check
-    if (flags.morningTokenCheck && mins >= 540 && mins <= 544 && state.lastTokenPingDate !== dateStr) {
-      state.lastTokenPingDate = dateStr;
-      runTokenCheckAndNotify(sendTelegram, { notifyTelegram: true }).catch(() => {});
+    // Pre-Market Battle Plan (default 08:55 IST, 5-min window)
+    if (flags.preMarketBattlePlan && sendBattlePlan) {
+      const target = parseHhMmToMins(flags.preMarketBattlePlanTime, 8 * 60 + 55);
+      const runKey = `${dateStr}@${target.label}`;
+      if (mins >= target.mins && mins <= target.mins + 4 && lastBattlePlanKey !== runKey) {
+        lastBattlePlanKey = runKey;
+        sendBattlePlan().catch(() => {});
+      }
     }
 
-    // 09:16 - 09:20 IST: Opening Bell Market Brief
-    if (flags.morningBrief && mins >= 556 && mins <= 560 && state.lastBriefDate !== dateStr) {
-      state.lastBriefDate = dateStr;
-      sendOpeningBellBrief(sendTelegram).catch(() => {});
+    // Daily Broker Token Expiry Check (default 09:00 IST, 5-min window)
+    if (flags.morningTokenCheck) {
+      const target = parseHhMmToMins(flags.morningTokenCheckTime, 9 * 60);
+      const runKey = `${dateStr}@${target.label}`;
+      if (mins >= target.mins && mins <= target.mins + 4 && lastTokenPingKey !== runKey) {
+        lastTokenPingKey = runKey;
+        state.lastTokenPingDate = dateStr;
+        runTokenCheckAndNotify(sendTelegram, { notifyTelegram: true }).catch(() => {});
+      }
+    }
+
+    // Opening Bell Market Brief (default 09:16 IST, 5-min window)
+    if (flags.morningBrief) {
+      const target = parseHhMmToMins(flags.morningBriefTime, 9 * 60 + 16);
+      const runKey = `${dateStr}@${target.label}`;
+      if (mins >= target.mins && mins <= target.mins + 4 && lastBriefKey !== runKey) {
+        lastBriefKey = runKey;
+        state.lastBriefDate = dateStr;
+        sendOpeningBellBrief(sendTelegram).catch(() => {});
+      }
     }
   }, 30000);
 }

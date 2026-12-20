@@ -91,14 +91,6 @@ export function AlertsView({
     }
   };
 
-  const handleClearAlerts = async () => {
-    const res = await authFetch('/api/alerts/clear', { method: 'POST' });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.state) onStateChange(data.state);
-    }
-  };
-
   const visibleAlerts = (alertsState?.alerts || []).filter((a) => {
     if (filterSide === 'ALL') return true;
     if (filterSide === 'OPTIONS') {
@@ -116,7 +108,7 @@ export function AlertsView({
             LIVE <span className="text-[#1b8a4b]">ALERTS</span> &amp; POST-MARKET
           </h1>
           <p className="mt-1.5 text-xs text-[#6b7385]">
-            Index &amp; Stock Option BUY/SELL scanner, equity surge alerts, Telegram push, and 1-Lot Post-Market Audit
+            Index &amp; Stock Option BUY/SELL scanner, equity surge alerts, and 1-Lot Post-Market Audit (Telegram pushes &amp; settings in <strong>Settings</strong>)
           </p>
         </div>
 
@@ -323,14 +315,6 @@ export function AlertsView({
                 </button>
               ))}
             </div>
-            {(alertsState?.alerts?.length || 0) > 0 && (
-              <button
-                onClick={handleClearAlerts}
-                className="min-h-[36px] rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#525b6e] hover:text-[#c93348] whitespace-nowrap shrink-0"
-              >
-                Clear
-              </button>
-            )}
           </div>
         </div>
 

@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   ExternalLink,
   RefreshCw,
-  Send,
   Sunrise,
 } from 'lucide-react';
 import type { PreMarketBattlePlanResponse, PreMarketMoverItem } from '../types/market';
@@ -110,8 +109,6 @@ export function PreMarketBattlePlanPanel({
   const [data, setData] = useState<PreMarketBattlePlanResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [sendingTg, setSendingTg] = useState(false);
-  const [tgMsg, setTgMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const loadPlan = useCallback(async (force = false) => {
     setLoading(true);
@@ -131,24 +128,6 @@ export function PreMarketBattlePlanPanel({
   useEffect(() => {
     loadPlan(false);
   }, [loadPlan]);
-
-  const handleSendTelegram = async () => {
-    setSendingTg(true);
-    setTgMsg(null);
-    try {
-      const res = await authFetch('/api/premarket/send-telegram', { method: 'POST' });
-      const json = await res.json();
-      if (res.ok && json.ok) {
-        setTgMsg({ ok: true, text: '8:55 AM Battle Plan sent to your Telegram!' });
-      } else {
-        setTgMsg({ ok: false, text: json?.error || 'Could not push Battle Plan to Telegram.' });
-      }
-    } catch (err: any) {
-      setTgMsg({ ok: false, text: err?.message || 'Telegram push failed.' });
-    } finally {
-      setSendingTg(false);
-    }
-  };
 
   if (loading && !data) {
     return (
@@ -205,24 +184,12 @@ export function PreMarketBattlePlanPanel({
             <span className="text-[#8a93a6]" aria-hidden="true">·</span>
             <span className="text-[11px] text-[#6b7385]">{data.feedName} · Updated {fmtAgo(data.updatedAt)}</span>
           </div>
-          {tgMsg && (
-            <p className={`mt-1 text-xs font-semibold ${tgMsg.ok ? 'text-[#1b8a4b]' : 'text-[#c93348]'}`}>
-              {tgMsg.text}
-            </p>
-          )}
+          <p className="mt-1 text-[11px] text-[#6b7385]">
+            Push manually to Telegram anytime from <strong>Settings → Telegram Bot</strong>.
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={handleSendTelegram}
-            disabled={sendingTg}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#141a26] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#141a26] hover:bg-[#141a26] hover:text-white disabled:opacity-60 whitespace-nowrap"
-          >
-            <Send className="h-3.5 w-3.5" />
-            {sendingTg ? 'Sending…' : 'Send Battle Plan to Telegram'}
-          </button>
-
           <button
             type="button"
             onClick={() => loadPlan(true)}

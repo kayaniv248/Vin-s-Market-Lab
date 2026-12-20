@@ -223,7 +223,7 @@ export function PostMarketAnalysisPanel({
               </h2>
             </div>
             <p className="mt-1.5 text-xs text-[#6b7385]">
-              Ordered by stock/option with exact SL, Target 1 &amp; Target 2 hit times, sideways Re-Entry rows when price returns to Open after SL, and per-stock averages. Auto-pushes at <strong>4:00 PM IST</strong> (manual send in <strong>Settings → Telegram Bot</strong>).
+              Ordered by stock/option with exact SL, Target 1 &amp; Target 2 hit times, sideways Re-Entry rows when price returns to Open after SL, and per-stock averages. Auto-pushes at your scheduled IST time (set in <strong>Settings → Scanners &amp; Schedule</strong>, manual send in <strong>Telegram Bot</strong>).
             </p>
           </div>
 

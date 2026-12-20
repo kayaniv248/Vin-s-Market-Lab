@@ -445,9 +445,14 @@ export interface AlertScannerConfig {
   autoOptionOi: boolean;
   autoOptionSignals: boolean;
   autoOrbVwap: boolean;
+  preMarketBattlePlan: boolean;
+  preMarketBattlePlanTime: string;
   morningTokenCheck: boolean;
+  morningTokenCheckTime: string;
   morningBrief: boolean;
+  morningBriefTime: string;
   postMarketReport: boolean;
+  postMarketReportTime: string;
   thresholdPct: number;
   telegramEnabled: boolean;
 }

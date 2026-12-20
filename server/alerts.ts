@@ -45,15 +45,27 @@ import { getFnoLotSizeMap } from './upstox.ts';
 const MAX_ALERTS = 300;
 const COOLDOWN_MS = 30 * 60 * 1000; // 30 min cooldown per (symbol + ruleKey) to avoid spam
 
+const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+function sanitizeHhMm(raw: unknown, fallback: string): string {
+  const s = String(raw || '').trim();
+  return HHMM_RE.test(s) ? s : fallback;
+}
+
 const config: AlertScannerConfig = {
   autoBuySell: true,
   autoSwing: true,
   autoOptionOi: true,
   autoOptionSignals: true,
   autoOrbVwap: true,
+  preMarketBattlePlan: true,
+  preMarketBattlePlanTime: '08:55',
   morningTokenCheck: true,
+  morningTokenCheckTime: '09:00',
   morningBrief: true,
+  morningBriefTime: '09:16',
   postMarketReport: true,
+  postMarketReportTime: '16:00',
   thresholdPct: 2.0,
   telegramEnabled: true,
   ...getPersistedAlertOverrides(),
@@ -1135,17 +1147,23 @@ export function startAlertScanner() {
 
   startMorningScheduler(
     () => ({
+      preMarketBattlePlan: config.preMarketBattlePlan,
+      preMarketBattlePlanTime: config.preMarketBattlePlanTime,
       morningTokenCheck: config.morningTokenCheck,
+      morningTokenCheckTime: config.morningTokenCheckTime,
       morningBrief: config.morningBrief,
+      morningBriefTime: config.morningBriefTime,
       telegramEnabled: config.telegramEnabled,
     }),
-    sendTelegramText
+    sendTelegramText,
+    triggerPreMarketBattlePlanTelegram
   );
 
   startPostMarketScheduler(
     () => alerts,
     () => ({
       postMarketReport: config.postMarketReport,
+      postMarketReportTime: config.postMarketReportTime,
       telegramEnabled: config.telegramEnabled,
     }),
     sendTelegramText,
@@ -1220,9 +1238,22 @@ export function updateAlertConfig(patch: Partial<AlertScannerConfig>): AlertScan
   if (typeof patch.autoOptionOi === 'boolean') config.autoOptionOi = patch.autoOptionOi;
   if (typeof patch.autoOptionSignals === 'boolean') config.autoOptionSignals = patch.autoOptionSignals;
   if (typeof patch.autoOrbVwap === 'boolean') config.autoOrbVwap = patch.autoOrbVwap;
+  if (typeof patch.preMarketBattlePlan === 'boolean') config.preMarketBattlePlan = patch.preMarketBattlePlan;
+  if (typeof patch.preMarketBattlePlanTime === 'string') {
+    config.preMarketBattlePlanTime = sanitizeHhMm(patch.preMarketBattlePlanTime, config.preMarketBattlePlanTime);
+  }
   if (typeof patch.morningTokenCheck === 'boolean') config.morningTokenCheck = patch.morningTokenCheck;
+  if (typeof patch.morningTokenCheckTime === 'string') {
+    config.morningTokenCheckTime = sanitizeHhMm(patch.morningTokenCheckTime, config.morningTokenCheckTime);
+  }
   if (typeof patch.morningBrief === 'boolean') config.morningBrief = patch.morningBrief;
+  if (typeof patch.morningBriefTime === 'string') {
+    config.morningBriefTime = sanitizeHhMm(patch.morningBriefTime, config.morningBriefTime);
+  }
   if (typeof patch.postMarketReport === 'boolean') config.postMarketReport = patch.postMarketReport;
+  if (typeof patch.postMarketReportTime === 'string') {
+    config.postMarketReportTime = sanitizeHhMm(patch.postMarketReportTime, config.postMarketReportTime);
+  }
   if (typeof patch.telegramEnabled === 'boolean') config.telegramEnabled = patch.telegramEnabled;
   if (typeof patch.thresholdPct === 'number' && Number.isFinite(patch.thresholdPct)) {
     config.thresholdPct = Math.max(0.5, Math.min(10, Math.round(patch.thresholdPct * 10) / 10));

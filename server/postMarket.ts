@@ -1444,7 +1444,7 @@ export async function renderPostMarketPreviewPng(
 
 export function startPostMarketScheduler(
   getAlertsPool: () => TriggeredAlert[],
-  getConfig: () => { postMarketReport: boolean; telegramEnabled: boolean },
+  getConfig: () => { postMarketReport: boolean; postMarketReportTime?: string; telegramEnabled: boolean },
   sendTelegramText: (html: string) => Promise<{ ok: boolean; error?: string }>,
   sendTelegramPhoto?: (
     png: Buffer,
@@ -1458,16 +1458,22 @@ export function startPostMarketScheduler(
   setInterval(() => {
     const ist = getIstParts();
     if (ist.dayOfWeek === 0 || ist.dayOfWeek === 6) return;
+    const cfg = getConfig();
+    if (!cfg.postMarketReport || !cfg.telegramEnabled) return;
+
+    const rawTime = String(cfg.postMarketReportTime || '16:00').trim();
+    const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(rawTime);
+    const targetMins = m ? Number(m[1]) * 60 + Number(m[2]) : 16 * 60;
+    const targetLabel = m ? `${m[1]}:${m[2]}` : '16:00';
+    const runKey = `${ist.dateStr}@${targetLabel}`;
     const mins = ist.hour * 60 + ist.minute;
-    // Automatically run & send Summary + Individual Stock PNGs for today's SENT recommendations at 4:00 PM – 4:15 PM IST
-    if (mins >= 16 * 60 && mins <= 16 * 60 + 15 && lastReportDateIst !== ist.dateStr) {
-      const cfg = getConfig();
-      if (cfg.postMarketReport && cfg.telegramEnabled) {
-        lastReportDateIst = ist.dateStr;
-        sendPostMarketTelegramReport(getAlertsPool(), sendTelegramText, sendTelegramPhoto, {
-          deliveryFilter: 'sent',
-        }).catch(() => {});
-      }
+
+    // Automatically run & send Summary + Individual Stock PNGs within 15-min window from scheduled IST time
+    if (mins >= targetMins && mins <= targetMins + 14 && lastReportDateIst !== runKey) {
+      lastReportDateIst = runKey;
+      sendPostMarketTelegramReport(getAlertsPool(), sendTelegramText, sendTelegramPhoto, {
+        deliveryFilter: 'sent',
+      }).catch(() => {});
     }
   }, 30_000);
 }
