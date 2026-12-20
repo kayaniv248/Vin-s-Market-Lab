@@ -51,6 +51,7 @@ import {
   triggerOpeningBellBrief,
   triggerPostMarketTelegramReport,
   triggerPreMarketBattlePlanTelegram,
+  triggerTomorrowOutlookTelegram,
   updateAlertConfig,
   verifyTelegramChatTarget,
 } from './server/alerts.ts';
@@ -61,6 +62,7 @@ import { getOptionStraddlePulse } from './server/straddle.ts';
 import { clearOrbScanCache, getOrbBreakoutScan } from './server/orb.ts';
 import { getPreMarketBattlePlan } from './server/premarket.ts';
 import { getMarketPulse } from './server/pulse.ts';
+import { getTomorrowOutlook } from './server/tomorrowOutlook.ts';
 import {
   claimInitialAdminPassword,
   createRateLimiter,
@@ -783,6 +785,27 @@ async function startServer() {
     }
   });
 
+  // Tomorrow's Market Outlook (Rule-Based 4-Pillar + Server-Side AI News & Earnings Synthesis)
+  app.get('/api/outlook/tomorrow', requireAccessWhenLocked, async (req, res) => {
+    const force = req.query.refresh === '1';
+    try {
+      const data = await getTomorrowOutlook(force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(data);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to generate Tomorrow Market Outlook' });
+    }
+  });
+
+  app.post('/api/outlook/send-telegram', requireAdmin, actionLimiter, async (_req, res) => {
+    try {
+      const result = await triggerTomorrowOutlookTelegram();
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to send Tomorrow Market Outlook' });
+    }
+  });
+
   // Live Alerts & Telegram Notifier endpoints (redact recipient PII when unauthenticated)
   const serializeAlertsStateFor = (req: express.Request) => {
     const state = getAlertsState();
@@ -847,6 +870,8 @@ async function startServer() {
       morningBriefTime: typeof body.morningBriefTime === 'string' ? body.morningBriefTime : undefined,
       postMarketReport: typeof body.postMarketReport === 'boolean' ? body.postMarketReport : undefined,
       postMarketReportTime: typeof body.postMarketReportTime === 'string' ? body.postMarketReportTime : undefined,
+      tomorrowOutlook: typeof body.tomorrowOutlook === 'boolean' ? body.tomorrowOutlook : undefined,
+      tomorrowOutlookTime: typeof body.tomorrowOutlookTime === 'string' ? body.tomorrowOutlookTime : undefined,
       telegramEnabled: typeof body.telegramEnabled === 'boolean' ? body.telegramEnabled : undefined,
       thresholdPct: typeof body.thresholdPct === 'number' ? body.thresholdPct : undefined,
     });

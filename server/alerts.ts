@@ -31,6 +31,11 @@ import {
 } from './morningBrief.ts';
 import { buildPreMarketTelegramHtml, getPreMarketBattlePlan } from './premarket.ts';
 import {
+  buildTomorrowOutlookTelegramHtml,
+  getTomorrowOutlook,
+  startTomorrowOutlookScheduler,
+} from './tomorrowOutlook.ts';
+import {
   BROKER_DEFINITIONS,
   getAppSettings,
   getPersistedAlertOverrides,
@@ -66,6 +71,8 @@ const config: AlertScannerConfig = {
   morningBriefTime: '09:16',
   postMarketReport: true,
   postMarketReportTime: '16:00',
+  tomorrowOutlook: true,
+  tomorrowOutlookTime: '19:30',
   thresholdPct: 2.0,
   telegramEnabled: true,
   ...getPersistedAlertOverrides(),
@@ -1170,6 +1177,15 @@ export function startAlertScanner() {
     sendTelegramPhoto
   );
 
+  startTomorrowOutlookScheduler(
+    () => ({
+      tomorrowOutlook: config.tomorrowOutlook,
+      tomorrowOutlookTime: config.tomorrowOutlookTime,
+      telegramEnabled: config.telegramEnabled,
+    }),
+    triggerTomorrowOutlookTelegram
+  );
+
   if (getTelegramCreds().token && !lastTelegramBotUsername) {
     probeTelegramBot().catch(() => {});
   }
@@ -1253,6 +1269,10 @@ export function updateAlertConfig(patch: Partial<AlertScannerConfig>): AlertScan
   if (typeof patch.postMarketReport === 'boolean') config.postMarketReport = patch.postMarketReport;
   if (typeof patch.postMarketReportTime === 'string') {
     config.postMarketReportTime = sanitizeHhMm(patch.postMarketReportTime, config.postMarketReportTime);
+  }
+  if (typeof patch.tomorrowOutlook === 'boolean') config.tomorrowOutlook = patch.tomorrowOutlook;
+  if (typeof patch.tomorrowOutlookTime === 'string') {
+    config.tomorrowOutlookTime = sanitizeHhMm(patch.tomorrowOutlookTime, config.tomorrowOutlookTime);
   }
   if (typeof patch.telegramEnabled === 'boolean') config.telegramEnabled = patch.telegramEnabled;
   if (typeof patch.thresholdPct === 'number' && Number.isFinite(patch.thresholdPct)) {
@@ -1544,6 +1564,12 @@ export async function triggerOpeningBellBrief() {
 export async function triggerPreMarketBattlePlanTelegram() {
   const plan = await getPreMarketBattlePlan(true);
   const html = buildPreMarketTelegramHtml(plan);
+  return sendTelegramText(html);
+}
+
+export async function triggerTomorrowOutlookTelegram() {
+  const outlook = await getTomorrowOutlook(true);
+  const html = buildTomorrowOutlookTelegramHtml(outlook);
   return sendTelegramText(html);
 }
 

@@ -453,6 +453,8 @@ export interface AlertScannerConfig {
   morningBriefTime: string;
   postMarketReport: boolean;
   postMarketReportTime: string;
+  tomorrowOutlook: boolean;
+  tomorrowOutlookTime: string;
   thresholdPct: number;
   telegramEnabled: boolean;
 }
@@ -1130,4 +1132,92 @@ export interface AuthStatusResponse {
   otpMaskedTarget: string | null;
   otpCooldownSec: number;
   otpPendingExpiresInSec: number;
+}
+
+export type TomorrowSignal = 'BULLISH' | 'NEUTRAL' | 'BEARISH';
+export type TomorrowVerdict =
+  | 'BULLISH'
+  | 'MILDLY_BULLISH'
+  | 'SIDEWAYS'
+  | 'MILDLY_BEARISH'
+  | 'BEARISH';
+
+export interface TomorrowOutlookPillar {
+  id: 'domestic' | 'global' | 'news' | 'earnings';
+  title: string;
+  weightPct: number;
+  score: number; // -100 to +100
+  signal: TomorrowSignal;
+  headline: string;
+  details: string[];
+}
+
+export interface TomorrowScenario {
+  id: 'bull' | 'base' | 'bear';
+  label: string;
+  probabilityPct: number;
+  trigger: string;
+  expectation: string;
+  focus: string;
+}
+
+export interface TomorrowIndexRange {
+  sym: 'NIFTY' | 'BANKNIFTY';
+  spot: number | null;
+  expectedGapPts: number | null;
+  support: number | null;
+  pivot: number | null;
+  resistance: number | null;
+  expectedLow: number | null;
+  expectedHigh: number | null;
+  pcrOi: number | null;
+  maxPain: number | null;
+}
+
+export interface TomorrowAiNewsImpactItem {
+  headline: string;
+  category: string;
+  impact: 'POSITIVE' | 'NEGATIVE' | 'MIXED' | 'NEUTRAL';
+  sectors: string[];
+  takeaway: string;
+}
+
+export interface TomorrowAiEarningsImpactItem {
+  companyOrTheme: string;
+  impact: 'POSITIVE' | 'NEGATIVE' | 'MIXED' | 'WATCH';
+  takeaway: string;
+}
+
+export interface TomorrowAiNewsSummary {
+  executiveSummary: string;
+  newsImpact: TomorrowAiNewsImpactItem[];
+  earningsImpact: TomorrowAiEarningsImpactItem[];
+  watchPoints: string[];
+  riskFlag: string;
+  generatedAt: string;
+}
+
+export interface TomorrowOutlookResponse {
+  updatedAt: string;
+  targetSessionLabel: string;
+  istTimeLabel: string;
+  verdict: TomorrowVerdict;
+  verdictLabel: string;
+  compositeScore: number;
+  probabilities: {
+    bullish: number;
+    sideways: number;
+    bearish: number;
+  };
+  pillars: TomorrowOutlookPillar[];
+  indexRanges: TomorrowIndexRange[];
+  scenarios: TomorrowScenario[];
+  sectorFocus: {
+    bullish: Array<{ name: string; avgPct: number; leader: string }>;
+    bearish: Array<{ name: string; avgPct: number; laggard: string }>;
+  };
+  sourceNewsCount: number;
+  sourceEarningsCount: number;
+  aiSummary: TomorrowAiNewsSummary | null;
+  aiError: string | null;
 }

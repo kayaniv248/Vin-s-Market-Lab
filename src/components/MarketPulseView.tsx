@@ -21,6 +21,7 @@ import type {
 import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtPct, moveTone } from '../utils/format';
 import { PreMarketBattlePlanPanel } from './PreMarketBattlePlanPanel';
+import { TomorrowOutlookPanel } from './TomorrowOutlookPanel';
 
 interface MarketPulseViewProps {
   onOpenOptions: () => void;
@@ -67,7 +68,7 @@ function countdownLabel(daysAway: number): string {
 }
 
 export function MarketPulseView({ onOpenOptions, onSelectSymbol }: MarketPulseViewProps) {
-  const [pulseMode, setPulseMode] = useState<'pulse' | 'battleplan'>(() => {
+  const [pulseMode, setPulseMode] = useState<'pulse' | 'battleplan' | 'tomorrow'>(() => {
     // Auto-focus 8:55 AM Battle Plan during pre-market/opening bell window (08:30–09:30 IST)
     const ist = new Date(Date.now() + 5.5 * 3600 * 1000);
     const day = ist.getUTCDay();
@@ -165,6 +166,16 @@ export function MarketPulseView({ onOpenOptions, onSelectSymbol }: MarketPulseVi
               <Sunrise className="h-3.5 w-3.5" />
               8:55 AM Battle Plan
             </button>
+            <button
+              type="button"
+              onClick={() => setPulseMode('tomorrow')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                pulseMode === 'tomorrow' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
+              }`}
+            >
+              <TrendingUp className="h-3.5 w-3.5" />
+              Tomorrow Outlook
+            </button>
           </div>
 
           {pulseMode === 'pulse' && (
@@ -190,6 +201,11 @@ export function MarketPulseView({ onOpenOptions, onSelectSymbol }: MarketPulseVi
 
       {pulseMode === 'battleplan' ? (
         <PreMarketBattlePlanPanel
+          onSelectSymbol={onSelectSymbol}
+          onOpenOptions={onOpenOptions}
+        />
+      ) : pulseMode === 'tomorrow' ? (
+        <TomorrowOutlookPanel
           onSelectSymbol={onSelectSymbol}
           onOpenOptions={onOpenOptions}
         />

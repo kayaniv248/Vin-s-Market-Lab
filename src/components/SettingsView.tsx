@@ -117,6 +117,7 @@ export function SettingsView({
   const [checkingToken, setCheckingToken] = useState(false);
   const [sendingBrief, setSendingBrief] = useState(false);
   const [sendingPlan, setSendingPlan] = useState(false);
+  const [sendingOutlook, setSendingOutlook] = useState(false);
   const [sendingPostMarket, setSendingPostMarket] = useState(false);
   const [postMarketDelivery, setPostMarketDelivery] = useState<'sent' | 'all'>('sent');
   const [clearingAlerts, setClearingAlerts] = useState(false);
@@ -272,7 +273,8 @@ export function SettingsView({
       | 'preMarketBattlePlanTime'
       | 'morningTokenCheckTime'
       | 'morningBriefTime'
-      | 'postMarketReportTime',
+      | 'postMarketReportTime'
+      | 'tomorrowOutlookTime',
     value: string,
   ) => {
     if (!HHMM_RE.test(value)) return;
@@ -501,6 +503,35 @@ export function SettingsView({
       });
     } finally {
       setSendingPlan(false);
+    }
+  };
+
+  const handleSendTomorrowOutlookNow = async () => {
+    setSendingOutlook(true);
+    setTgResult(null);
+    try {
+      const res = await authFetch('/api/outlook/send-telegram', { method: 'POST' });
+      const json = await res.json();
+      setTgResult({
+        ok: Boolean(res.ok && json.ok),
+        botUsername: data?.telegram.botUsername || null,
+        botName: null,
+        message:
+          res.ok && json.ok
+            ? "Tomorrow's Market Outlook (Rule + AI) pushed to your Telegram."
+            : json.error || "Could not send Tomorrow's Market Outlook.",
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err: any) {
+      setTgResult({
+        ok: false,
+        botUsername: null,
+        botName: null,
+        message: err?.message || "Could not send Tomorrow's Market Outlook.",
+        checkedAt: new Date().toISOString(),
+      });
+    } finally {
+      setSendingOutlook(false);
     }
   };
 
@@ -1230,6 +1261,16 @@ export function SettingsView({
                 {sendingPlan ? 'Sending Battle Plan…' : `Push ${formatIst12h(data.alertsConfig.preMarketBattlePlanTime, '08:55')} Battle Plan`}
               </button>
 
+              <button
+                type="button"
+                onClick={handleSendTomorrowOutlookNow}
+                disabled={sendingOutlook}
+                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3.5 py-2 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60"
+              >
+                <Send className="h-3.5 w-3.5 text-[#1b8a4b]" />
+                {sendingOutlook ? 'Sending Outlook…' : `Push ${formatIst12h(data.alertsConfig.tomorrowOutlookTime, '19:30')} Tomorrow Outlook`}
+              </button>
+
               <div className="flex flex-col gap-1.5 sm:col-span-2 sm:flex-row sm:items-center">
                 <button
                   type="button"
@@ -1629,6 +1670,13 @@ export function SettingsView({
                     defaultTime: '16:00',
                     title: 'Post-Market 1-Lot Images (Summary + Stocks)',
                     desc: 'Audits every recommended Stock & Option on 1 lot with SL, T1 & T2 hit times and sends full image cards.',
+                  },
+                  {
+                    key: 'tomorrowOutlook',
+                    timeKey: 'tomorrowOutlookTime',
+                    defaultTime: '19:30',
+                    title: "Tomorrow's Market Outlook (Rule + AI)",
+                    desc: '4-pillar score, VIX/OI expected ranges, and AI news & earnings impact synthesis for the next NSE session.',
                   },
                 ] as const
               ).map((item) => {
