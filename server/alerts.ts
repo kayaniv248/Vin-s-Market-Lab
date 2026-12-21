@@ -20,6 +20,7 @@ import {
   renderPostMarketPreviewPng,
   runPostMarketAnalysis,
   sendPostMarketTelegramReport,
+  startOutcomeTrackerScheduler,
   startPostMarketScheduler,
   updateJournalTelegramSent,
 } from './postMarket.ts';
@@ -90,6 +91,49 @@ let lastTelegramError: string | null = null;
 let lastTelegramBotUsername: string | null = null;
 let scannerStarted = false;
 let scanInProgress = false;
+
+interface QueuedTelegramItem {
+  html: string;
+  onDone?: (result: { ok: boolean; error?: string }) => void;
+}
+const telegramQueue: QueuedTelegramItem[] = [];
+let telegramQueueDraining = false;
+const TELEGRAM_QUEUE_SPACING_MS = 500;
+
+function toIstDateStrAlerts(iso: string): string {
+  const ts = Date.parse(iso);
+  const safe = Number.isNaN(ts) ? Date.now() : ts;
+  return new Date(safe + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+async function drainTelegramQueue() {
+  if (telegramQueueDraining) return;
+  telegramQueueDraining = true;
+  try {
+    while (telegramQueue.length > 0) {
+      const next = telegramQueue.shift()!;
+      try {
+        const res = await sendTelegramText(next.html);
+        next.onDone?.(res);
+      } catch (err: any) {
+        next.onDone?.({ ok: false, error: err?.message || 'Telegram queue send failed' });
+      }
+      if (telegramQueue.length > 0) {
+        await new Promise((r) => setTimeout(r, TELEGRAM_QUEUE_SPACING_MS));
+      }
+    }
+  } finally {
+    telegramQueueDraining = false;
+  }
+}
+
+export function enqueueTelegramAlertMessage(
+  html: string,
+  onDone?: (result: { ok: boolean; error?: string }) => void
+) {
+  telegramQueue.push({ html, onDone });
+  drainTelegramQueue().catch(() => {});
+}
 
 export function getPrimaryEnvChatIds(): string[] {
   const raw = (process.env.TELEGRAM_CHAT_ID || '').trim();
@@ -480,18 +524,43 @@ async function emitAlert(
   }
 
   const time = customTimeIso || new Date(now).toISOString();
+  const sessionDate = toIstDateStrAlerts(time);
   const label = payload.contractLabel || payload.sym;
-  const dupExists = alerts.some(
-    (a) => a.time === time && (a.contractLabel || a.sym) === label && a.side === payload.side
-  );
+  const dupExists = alerts.some((a) => {
+    if (a.time === time && (a.contractLabel || a.sym) === label && a.side === payload.side) {
+      return true;
+    }
+    if (
+      !bypassCooldown &&
+      !payload.isExitAlert &&
+      !a.isExitAlert &&
+      (a.sessionDate || toIstDateStrAlerts(a.time)) === sessionDate &&
+      (a.contractLabel || a.sym) === label &&
+      a.side === payload.side &&
+      a.category === payload.category
+    ) {
+      return true;
+    }
+    return false;
+  });
   if (dupExists) return null;
 
   cooldowns.set(dedupeKey, now);
 
-  // Evaluate throttle only AFTER cooldown & duplicate checks pass so skipped alerts never burn burst quota
   const shouldSkipLiveTg = typeof skipLiveTelegram === 'function' ? skipLiveTelegram() : skipLiveTelegram;
-  let telegramSent = false;
+  const item: TriggeredAlert = {
+    id: crypto.randomUUID(),
+    ...payload,
+    time,
+    sessionDate,
+    telegramSent: false,
+  };
 
+  alerts.unshift(item);
+  if (alerts.length > MAX_ALERTS) alerts.length = MAX_ALERTS;
+  recordAlertInJournal(item);
+
+  // One stock/option alert = one separate Telegram message, delivered via paced FIFO queue
   if (!shouldSkipLiveTg && config.telegramEnabled && getTelegramCreds().configured) {
     const isOpt = payload.instrumentType === 'INDEX_OPT' || payload.instrumentType === 'STOCK_OPT';
     const badge = isOpt
@@ -520,20 +589,14 @@ async function emitAlert(
       .filter(Boolean)
       .join('\n');
 
-    const sent = await sendTelegramText(msg);
-    telegramSent = sent.ok;
+    enqueueTelegramAlertMessage(msg, (sent) => {
+      if (sent.ok) {
+        item.telegramSent = true;
+        updateJournalTelegramSent([item.id], true);
+      }
+    });
   }
 
-  const item: TriggeredAlert = {
-    id: crypto.randomUUID(),
-    ...payload,
-    time,
-    telegramSent,
-  };
-
-  alerts.unshift(item);
-  if (alerts.length > MAX_ALERTS) alerts.length = MAX_ALERTS;
-  recordAlertInJournal(item);
   return item;
 }
 
@@ -573,19 +636,11 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
     return anchorCache.get(sym) || null;
   };
 
-  let tgBurstCount = 0;
-  const throttledNewAlerts: TriggeredAlert[] = [];
-  const shouldThrottleLiveTg = () => {
-    if (marketClosedManual) return true;
-    tgBurstCount++;
-    return tgBurstCount > 6;
-  };
+  // Every live stock/option alert gets its own separate Telegram message (never batched)
+  const shouldThrottleLiveTg = () => marketClosedManual;
   const trackCreated = (created: TriggeredAlert | null) => {
     if (!created) return;
     newAlerts.push(created);
-    if (!marketClosedManual && !created.telegramSent && !created.isExitAlert) {
-      throttledNewAlerts.push(created);
-    }
   };
 
   if (marketClosedManual) {
@@ -1097,44 +1152,6 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
         // Tolerate transient option scanner errors
       }
     }
-
-    // Deliver ALL burst-throttled new signals via chunked Telegram summaries (no silent truncation)
-    if (!marketClosedManual && throttledNewAlerts.length > 0 && config.telegramEnabled && getTelegramCreds().configured) {
-      const chunks: TriggeredAlert[][] = [];
-      let currentChunk: TriggeredAlert[] = [];
-      let currentLen = 0;
-
-      for (const a of throttledNewAlerts) {
-        const lbl = escapeHtml(a.contractLabel || a.sym);
-        const line = `• <b>${a.side} ${lbl}</b> @ ₹${a.ltp.toLocaleString('en-IN')}${a.stopLoss ? ` · SL ₹${a.stopLoss}` : ''}${a.target1 ? ` · T1 ₹${a.target1}` : ''}`;
-        if (currentChunk.length >= 18 || (currentChunk.length > 0 && currentLen + line.length + 1 > 3400)) {
-          chunks.push(currentChunk);
-          currentChunk = [];
-          currentLen = 0;
-        }
-        currentChunk.push(a);
-        currentLen += line.length + 1;
-      }
-      if (currentChunk.length > 0) chunks.push(currentChunk);
-
-      for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i];
-        const header =
-          chunks.length > 1
-            ? `<b>📡 Additional Scan Signals (${i + 1}/${chunks.length} · ${chunk.length} items)</b>`
-            : `<b>📡 +${chunk.length} Additional Scan Signal${chunk.length === 1 ? '' : 's'}</b>`;
-        const lines = chunk.map((a) => {
-          const lbl = escapeHtml(a.contractLabel || a.sym);
-          return `• <b>${a.side} ${lbl}</b> @ ₹${a.ltp.toLocaleString('en-IN')}${a.stopLoss ? ` · SL ₹${a.stopLoss}` : ''}${a.target1 ? ` · T1 ₹${a.target1}` : ''}`;
-        });
-        const sent = await sendTelegramText([header, ...lines].join('\n'));
-        if (sent.ok) {
-          const sentIds = chunk.map((a) => a.id);
-          for (const a of chunk) a.telegramSent = true;
-          updateJournalTelegramSent(sentIds, true);
-        }
-      }
-    }
   } finally {
     scanInProgress = false;
   }
@@ -1184,6 +1201,12 @@ export function startAlertScanner() {
       telegramEnabled: config.telegramEnabled,
     }),
     triggerTomorrowOutlookTelegram
+  );
+
+  startOutcomeTrackerScheduler(
+    () => alerts,
+    () => ({ telegramEnabled: config.telegramEnabled }),
+    (html) => enqueueTelegramAlertMessage(html)
   );
 
   if (getTelegramCreds().token && !lastTelegramBotUsername) {
@@ -1290,9 +1313,10 @@ export function clearAlertHistory() {
 
 export async function getPostMarketAudit(
   scope: 'today' | 'all' = 'today',
-  deliveryFilter: 'sent' | 'all' = 'sent'
+  deliveryFilter: 'sent' | 'all' = 'sent',
+  forceRefresh = false
 ) {
-  return runPostMarketAnalysis(alerts, scope, { deliveryFilter });
+  return runPostMarketAnalysis(alerts, scope, { deliveryFilter, forceRefresh });
 }
 
 export async function triggerPostMarketTelegramReport(deliveryFilter: 'sent' | 'all' = 'sent') {

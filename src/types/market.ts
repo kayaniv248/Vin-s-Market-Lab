@@ -437,6 +437,35 @@ export interface TriggeredAlert {
   target2?: number;
   lotSize?: number;
   delta?: number;
+  // Persisted daily session date & saved SL/T1/T2 outcome tracking
+  sessionDate?: string; // YYYY-MM-DD (IST)
+  savedOutcome?: PersistedAlertOutcome;
+}
+
+export interface PersistedAlertOutcome {
+  status: PostMarketOutcome;
+  outcomeLabel: string;
+  slHitTime: string | null;
+  t1HitTime: string | null;
+  t2HitTime: string | null;
+  exitPrice: number;
+  currentPrice: number;
+  pointsMove: number;
+  pctMove: number;
+  lotSize: number;
+  oneLotCapital: number;
+  oneLotPnl: number;
+  oneLotRoiPct: number;
+  dayHigh: number | null;
+  dayLow: number | null;
+  priceMode: 'intraday_candle' | 'live_quote' | 'delta_estimated' | 'entry_only';
+  verdictNote: string;
+  finalized: boolean;
+  lastCheckedAt: string;
+  slNotified?: boolean;
+  t1Notified?: boolean;
+  t2Notified?: boolean;
+  legs?: PostMarketTradeAudit[];
 }
 
 export interface AlertScannerConfig {
@@ -665,6 +694,8 @@ export interface PostMarketAnalysisResponse {
   deliveryFilter?: 'sent' | 'all';
   excludedUnsentCount?: number;
   excludedExitCount?: number;
+  finalizedCount?: number;
+  openCount?: number;
 }
 
 export type OptionBuildup = 'Long Buildup' | 'Short Buildup' | 'Short Covering' | 'Long Unwinding' | 'Neutral';

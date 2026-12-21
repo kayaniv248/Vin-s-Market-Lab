@@ -14,6 +14,16 @@ interface AlertsViewProps {
   onSelectSymbol: (sym: string, tf?: string) => void;
 }
 
+function getTodayIstDate(): string {
+  return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function toAlertIstDate(iso: string): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return getTodayIstDate();
+  return new Date(ts + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
 export function AlertsView({
   alertsState,
   smData,
@@ -22,6 +32,7 @@ export function AlertsView({
   onSelectSymbol,
 }: AlertsViewProps) {
   const [viewMode, setViewMode] = useState<'live' | 'postmarket'>('live');
+  const [dayFilter, setDayFilter] = useState<'today' | 'all'>('today');
   const [filterSide, setFilterSide] = useState<'ALL' | 'BUY' | 'SELL' | 'OPTIONS'>('ALL');
   const [symInput, setSymInput] = useState('');
   const [side, setSide] = useState<AlertSide>('BUY');
@@ -91,7 +102,12 @@ export function AlertsView({
     }
   };
 
+  const todayIst = getTodayIstDate();
   const visibleAlerts = (alertsState?.alerts || []).filter((a) => {
+    if (dayFilter === 'today') {
+      const d = a.sessionDate || toAlertIstDate(a.time);
+      if (d !== todayIst) return false;
+    }
     if (filterSide === 'ALL') return true;
     if (filterSide === 'OPTIONS') {
       return a.category === 'OPTION_SIGNAL' || a.category === 'OPTION_OI' || a.instrumentType === 'INDEX_OPT' || a.instrumentType === 'STOCK_OPT';
@@ -139,7 +155,7 @@ export function AlertsView({
           <button
             onClick={handleScanNow}
             disabled={scanning}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-[#2563eb] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1d4ed8] disabled:opacity-60 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3.5 py-2 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
             {scanning ? 'Scanning…' : 'Scan Market Now'}
@@ -148,11 +164,7 @@ export function AlertsView({
       </div>
 
       {viewMode === 'postmarket' ? (
-        <PostMarketAnalysisPanel
-          onSelectSymbol={onSelectSymbol}
-          onScanNow={handleScanNow}
-          scanning={scanning}
-        />
+        <PostMarketAnalysisPanel onSelectSymbol={onSelectSymbol} />
       ) : (
         <>
       {/* Custom Price Alert Builder & Active Rules */}
@@ -298,10 +310,27 @@ export function AlertsView({
           <div>
             <h2 className="font-display text-xl font-bold text-[#141a26]">Triggered Alert Feed</h2>
             <p className="text-xs text-[#6b7385]">
-              {visibleAlerts.length} alerts · Tap any alert to open its live candlestick chart immediately
+              {visibleAlerts.length} saved alert{visibleAlerts.length === 1 ? '' : 's'} ({dayFilter === 'today' ? 'Today' : 'All Days'}) · Auto-scans every 10s during market hours; tap any row for its chart
             </p>
           </div>
           <div className="flex max-w-full flex-wrap items-center gap-2">
+            <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
+              {([
+                { key: 'today', label: 'Today' },
+                { key: 'all', label: 'All Days' },
+              ] as const).map((d) => (
+                <button
+                  key={d.key}
+                  onClick={() => setDayFilter(d.key)}
+                  className={`min-h-[34px] rounded px-2.5 text-xs font-semibold whitespace-nowrap shrink-0 ${
+                    dayFilter === d.key ? 'bg-white text-[#141a26] shadow-xs' : 'text-[#6b7385] hover:text-[#141a26]'
+                  }`}
+                >
+                  {d.label}
+                </button>
+              ))}
+            </div>
+
             <div className="flex max-w-full items-center overflow-x-auto no-scrollbar rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
               {(['ALL', 'BUY', 'SELL', 'OPTIONS'] as const).map((f) => (
                 <button
@@ -321,9 +350,12 @@ export function AlertsView({
         {visibleAlerts.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-10 text-center">
             <BellRing className="h-6 w-6 text-[#8a93a6]" />
-            <p className="mt-2 text-xs font-semibold text-[#141a26]">No alerts triggered yet</p>
+            <p className="mt-2 text-xs font-semibold text-[#141a26]">
+              {dayFilter === 'today' ? 'No alerts saved for today yet' : 'No alerts saved yet'}
+            </p>
             <p className="mt-1 max-w-md text-xs text-[#6b7385]">
-              Tap <strong>Scan Market Now</strong> above to check current BUY/SELL movers and Index/Stock Options right now, or set a custom target price. During market hours, the scanner watches automatically every 10 seconds.
+              During market hours, signals are scanned automatically every 10 seconds and saved here for the day — no manual rescanning needed.
+              {dayFilter === 'today' ? ' Switch to All Days to review earlier sessions.' : ''}
             </p>
           </div>
         ) : (
@@ -351,6 +383,28 @@ export function AlertsView({
                     <span className="text-[#6b7385]">· {a.sector}</span>
                     <span className="text-[#6b7385]">· {fmtAgo(a.time)}</span>
                     {a.telegramSent && <span className="text-[#2563eb] font-medium">· Sent to Telegram</span>}
+                    {a.savedOutcome && (
+                      <span
+                        className={`font-mono text-[10.5px] font-semibold tabular-nums ${
+                          a.savedOutcome.t2HitTime || a.savedOutcome.t1HitTime
+                            ? 'text-[#17603a]'
+                            : a.savedOutcome.slHitTime
+                              ? 'text-[#b42336]'
+                              : 'text-[#525b6e]'
+                        }`}
+                      >
+                        ·{' '}
+                        {a.savedOutcome.t2HitTime
+                          ? `T2 Hit · ${a.savedOutcome.t2HitTime}`
+                          : a.savedOutcome.t1HitTime
+                            ? `T1 Hit · ${a.savedOutcome.t1HitTime}`
+                            : a.savedOutcome.slHitTime
+                              ? `SL Hit · ${a.savedOutcome.slHitTime}`
+                              : a.savedOutcome.finalized
+                                ? a.savedOutcome.outcomeLabel
+                                : 'Open'}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1 text-xs font-semibold text-[#141a26]">{a.title}</div>
                   <div className="mt-0.5 text-[11px] text-[#6b7385]">{a.detail}</div>

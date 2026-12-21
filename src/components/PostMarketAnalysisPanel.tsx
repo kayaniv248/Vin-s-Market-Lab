@@ -18,8 +18,6 @@ import { fmtAgo, fmtInr } from '../utils/format';
 
 interface PostMarketAnalysisPanelProps {
   onSelectSymbol: (sym: string, tf?: string) => void;
-  onScanNow: () => Promise<void>;
-  scanning: boolean;
 }
 
 function fmtSignedInr(n: number): string {
@@ -56,11 +54,7 @@ interface ComputedStockAvg {
   netPnl: number;
 }
 
-export function PostMarketAnalysisPanel({
-  onSelectSymbol,
-  onScanNow,
-  scanning,
-}: PostMarketAnalysisPanelProps) {
+export function PostMarketAnalysisPanel({ onSelectSymbol }: PostMarketAnalysisPanelProps) {
   const [scope, setScope] = useState<'today' | 'all'>('today');
   const [deliveryFilter, setDeliveryFilter] = useState<'sent' | 'all'>('sent');
   const [instFilter, setInstFilter] = useState<'ALL' | 'EQUITY' | 'INDEX_OPT' | 'STOCK_OPT'>('ALL');
@@ -76,23 +70,29 @@ export function PostMarketAnalysisPanel({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
-  const loadAnalysis = useCallback(async (targetScope: 'today' | 'all', targetDelivery: 'sent' | 'all') => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await authFetch(`/api/postmarket/analysis?scope=${targetScope}&delivery=${targetDelivery}`);
-      const json = await res.json();
-      if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
-      setData(json as PostMarketAnalysisResponse);
-    } catch (err: any) {
-      setError(err?.message || 'Could not run Post-Market 1-Lot Analysis.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadAnalysis = useCallback(
+    async (targetScope: 'today' | 'all', targetDelivery: 'sent' | 'all', refreshOpen = false) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const refreshQs = refreshOpen ? '&refresh=1' : '';
+        const res = await authFetch(
+          `/api/postmarket/analysis?scope=${targetScope}&delivery=${targetDelivery}${refreshQs}`
+        );
+        const json = await res.json();
+        if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
+        setData(json as PostMarketAnalysisResponse);
+      } catch (err: any) {
+        setError(err?.message || 'Could not load Post-Market 1-Lot Analysis.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
-    loadAnalysis(scope, deliveryFilter);
+    loadAnalysis(scope, deliveryFilter, false);
   }, [scope, deliveryFilter, loadAnalysis]);
 
   useEffect(() => {
@@ -134,11 +134,6 @@ export function PostMarketAnalysisPanel({
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [showImagePreview, previewTarget, deliveryFilter, previewNonce, data?.summary?.totalAlerts]);
-
-  const handleScanAndAnalyze = async () => {
-    await onScanNow();
-    await loadAnalysis(scope, deliveryFilter);
-  };
 
   const filteredTrades = useMemo(() => {
     if (!data) return [];
@@ -223,29 +218,24 @@ export function PostMarketAnalysisPanel({
               </h2>
             </div>
             <p className="mt-1.5 text-xs text-[#6b7385]">
-              Ordered by stock/option with exact SL, Target 1 &amp; Target 2 hit times, sideways Re-Entry rows when price returns to Open after SL, and per-stock averages. Auto-pushes at your scheduled IST time (set in <strong>Settings → Scanners &amp; Schedule</strong>, manual send in <strong>Telegram Bot</strong>).
+              Saved outcomes load instantly with exact SL, Target 1 &amp; Target 2 hit times, sideways Re-Entry rows, and per-stock averages. Auto-pushes at your scheduled IST time (set in <strong>Settings → Scanners &amp; Schedule</strong>, manual send in <strong>Telegram Bot</strong>).
             </p>
+            {data && s && s.totalAlerts > 0 && (
+              <p className="mt-1 font-mono text-[11px] font-medium text-[#525b6e] tabular-nums">
+                {data.finalizedCount ?? 0} finalized · {data.openCount ?? 0} open
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={handleScanAndAnalyze}
-              disabled={scanning || loading}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60 whitespace-nowrap"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
-              {scanning ? 'Scanning…' : 'Scan & Log Now'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => loadAnalysis(scope, deliveryFilter)}
+              onClick={() => loadAnalysis(scope, deliveryFilter, true)}
               disabled={loading}
               className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60 whitespace-nowrap"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Re-Analyze
+              Refresh Open Trades
             </button>
 
             <button
@@ -478,7 +468,7 @@ export function PostMarketAnalysisPanel({
               </>
             ) : (
               <>
-                Tap <strong>Scan &amp; Log Now</strong> to audit qualifying Stocks, 15m ORB, Index Options, and Stock Options with real intraday SL, T1 &amp; T2 hit times and sideways Re-Entry detection.
+                Telegram-sent alerts are logged and tracked automatically during market hours with real intraday SL, T1 &amp; T2 hit times and sideways Re-Entry detection.
               </>
             )}
           </p>
@@ -494,12 +484,12 @@ export function PostMarketAnalysisPanel({
             )}
             <button
               type="button"
-              onClick={handleScanAndAnalyze}
-              disabled={scanning}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md bg-[#141a26] px-4 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60"
+              onClick={() => loadAnalysis(scope, deliveryFilter, true)}
+              disabled={loading}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-4 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-60"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
-              {scanning ? 'Scanning Market…' : 'Scan Market Now & Log Signals'}
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              {loading ? 'Refreshing…' : 'Refresh Open Trades'}
             </button>
           </div>
         </div>

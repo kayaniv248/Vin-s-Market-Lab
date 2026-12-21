@@ -882,8 +882,9 @@ async function startServer() {
   app.get('/api/postmarket/analysis', requireAccessWhenLocked, async (req, res) => {
     const scope = req.query.scope === 'all' ? 'all' : 'today';
     const delivery = req.query.delivery === 'all' ? 'all' : 'sent';
+    const forceRefresh = req.query.refresh === '1';
     try {
-      const data = await getPostMarketAudit(scope, delivery);
+      const data = await getPostMarketAudit(scope, delivery, forceRefresh);
       res.setHeader('Cache-Control', 'no-store');
       res.json(data);
     } catch (err: any) {

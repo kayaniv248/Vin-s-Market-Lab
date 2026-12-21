@@ -5,6 +5,7 @@ import type {
   AlertCategory,
   AlertInstrumentType,
   Candle,
+  PersistedAlertOutcome,
   PostMarketAnalysisResponse,
   PostMarketCategorySummary,
   PostMarketOutcome,
@@ -32,6 +33,9 @@ let journalLoaded = false;
 let lastReportSentAt: string | null = null;
 let lastReportDateIst: string | null = null;
 let postMarketSchedulerStarted = false;
+let outcomeTrackerStarted = false;
+let outcomeTrackerRunning = false;
+let lastEodFinalizeDateIst: string | null = null;
 
 interface CandleCacheEntry {
   candles: Candle[];
@@ -79,7 +83,10 @@ function loadJournalOnce() {
       const raw = fs.readFileSync(JOURNAL_FILE, 'utf8');
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        journal = parsed.slice(0, MAX_JOURNAL_ENTRIES);
+        journal = parsed.slice(0, MAX_JOURNAL_ENTRIES).map((a) => ({
+          ...a,
+          sessionDate: a.sessionDate || toIstDateStr(a.time),
+        }));
       }
     }
   } catch {
@@ -106,12 +113,25 @@ export function getJournalAlerts(): TriggeredAlert[] {
 export function recordAlertInJournal(alert: TriggeredAlert) {
   loadJournalOnce();
   const label = alert.contractLabel || alert.sym;
+  const sessionDate = alert.sessionDate || toIstDateStr(alert.time);
+  alert.sessionDate = sessionDate;
+  const isExit = isExitNotification(alert);
   if (
-    journal.some(
-      (a) =>
-        a.id === alert.id ||
-        (a.time === alert.time && (a.contractLabel || a.sym) === label && a.side === alert.side)
-    )
+    journal.some((a) => {
+      if (a.id === alert.id) return true;
+      if (a.time === alert.time && (a.contractLabel || a.sym) === label && a.side === alert.side) return true;
+      if (
+        !isExit &&
+        !isExitNotification(a) &&
+        (a.sessionDate || toIstDateStr(a.time)) === sessionDate &&
+        (a.contractLabel || a.sym) === label &&
+        a.side === alert.side &&
+        a.category === alert.category
+      ) {
+        return true;
+      }
+      return false;
+    })
   ) {
     return;
   }
@@ -131,6 +151,57 @@ export function updateJournalTelegramSent(ids: string[], sent: boolean) {
     if (idSet.has(a.id) && a.telegramSent !== sent) {
       a.telegramSent = sent;
       changed = true;
+    }
+  }
+  if (changed) saveJournal();
+}
+
+export function updateJournalOutcome(alertId: string, outcome: PersistedAlertOutcome) {
+  loadJournalOnce();
+  let changed = false;
+  for (const a of journal) {
+    if (a.id === alertId) {
+      const prev = a.savedOutcome;
+      a.savedOutcome = {
+        ...outcome,
+        slNotified: outcome.slNotified ?? prev?.slNotified ?? false,
+        t1Notified: outcome.t1Notified ?? prev?.t1Notified ?? false,
+        t2Notified: outcome.t2Notified ?? prev?.t2Notified ?? false,
+      };
+      changed = true;
+      break;
+    }
+  }
+  if (changed) saveJournal();
+}
+
+export function markJournalOutcomeNotified(
+  alertId: string,
+  fields: Array<'slNotified' | 't1Notified' | 't2Notified'>,
+  alertsPool?: TriggeredAlert[]
+) {
+  if (!fields.length) return;
+  loadJournalOnce();
+  let changed = false;
+  for (const a of journal) {
+    if (a.id === alertId && a.savedOutcome) {
+      for (const f of fields) {
+        if (!a.savedOutcome[f]) {
+          a.savedOutcome[f] = true;
+          changed = true;
+        }
+      }
+      break;
+    }
+  }
+  if (alertsPool) {
+    for (const a of alertsPool) {
+      if (a.id === alertId && a.savedOutcome) {
+        for (const f of fields) {
+          a.savedOutcome[f] = true;
+        }
+        break;
+      }
     }
   }
   if (changed) saveJournal();
@@ -660,23 +731,49 @@ function evaluateWithSidewaysReentry(params: {
 export async function runPostMarketAnalysis(
   alertsPool: TriggeredAlert[],
   scope: 'today' | 'all' = 'today',
-  options?: { deliveryFilter?: 'sent' | 'all' }
+  options?: { deliveryFilter?: 'sent' | 'all'; forceRefresh?: boolean }
 ): Promise<PostMarketAnalysisResponse> {
   loadJournalOnce();
   const deliveryFilter: 'sent' | 'all' = options?.deliveryFilter === 'all' ? 'all' : 'sent';
+  const forceRefresh = Boolean(options?.forceRefresh);
 
+  const poolById = new Map<string, TriggeredAlert>();
   const mergedMap = new Map<string, TriggeredAlert>();
-  for (const a of alertsPool) mergedMap.set(a.id, a);
+  for (const a of alertsPool) {
+    poolById.set(a.id, a);
+    mergedMap.set(a.id, a);
+  }
   for (const a of journal) {
-    if (!mergedMap.has(a.id)) mergedMap.set(a.id, a);
+    const existing = mergedMap.get(a.id);
+    if (!existing) {
+      mergedMap.set(a.id, a);
+    } else {
+      // Keep the most up-to-date savedOutcome / telegramSent across memory and journal
+      if (a.telegramSent && !existing.telegramSent) existing.telegramSent = true;
+      if (
+        a.savedOutcome &&
+        (!existing.savedOutcome ||
+          (a.savedOutcome.finalized && !existing.savedOutcome.finalized) ||
+          Date.parse(a.savedOutcome.lastCheckedAt || '') >
+            Date.parse(existing.savedOutcome.lastCheckedAt || ''))
+      ) {
+        existing.savedOutcome = a.savedOutcome;
+      }
+      if (!existing.sessionDate) existing.sessionDate = a.sessionDate || toIstDateStr(a.time);
+    }
   }
 
-  const todayIst = getIstParts().dateStr;
+  const istNow = getIstParts();
+  const todayIst = istNow.dateStr;
+  const istMins = istNow.hour * 60 + istNow.minute;
+  const currentMarketStatus = getMarketStatus();
   const allAlerts = [...mergedMap.values()].sort((a, b) => Date.parse(b.time) - Date.parse(a.time));
 
   // Strict Today filtering (no silent fallback to an earlier session's trades)
   const dateScoped =
-    scope === 'today' ? allAlerts.filter((a) => toIstDateStr(a.time) === todayIst) : allAlerts;
+    scope === 'today'
+      ? allAlerts.filter((a) => (a.sessionDate || toIstDateStr(a.time)) === todayIst)
+      : allAlerts;
 
   // Exclude exit notifications (e.g. Swing VCP Target/Stop updates) from fresh recommendation audits
   let excludedExitCount = 0;
@@ -694,89 +791,109 @@ export async function runPostMarketAnalysis(
     selectedAlerts.push(a);
   }
 
-  const [sm, lotMap] = await Promise.all([
-    getSmartMoneySnapshot(),
-    getFnoLotSizeMap().catch(() => new Map<string, number>()),
-  ]);
-
-  const quoteBySym = new Map<string, { ltp: number; high: number; low: number; pct: number }>();
-  for (const ix of sm.indices) {
-    quoteBySym.set(ix.symbol, { ltp: ix.ltp, high: ix.high, low: ix.low, pct: ix.pct });
-  }
-  for (const st of sm.stocks) {
-    quoteBySym.set(st.sym, { ltp: st.ltp, high: st.high, low: st.low, pct: st.pct });
-  }
-
-  const optionUnderlyings = new Set<string>();
-  const uniqueSyms = new Set<string>();
-  const datesBySym = new Map<string, Set<string>>();
-  const optKeyDates = new Map<string, string>();
+  const trades: PostMarketTradeAudit[] = [];
+  const reusedAlerts: TriggeredAlert[] = [];
+  const alertsToFetch: TriggeredAlert[] = [];
 
   for (const a of selectedAlerts) {
-    uniqueSyms.add(a.sym);
-    const dIst = toIstDateStr(a.time);
-    const set = datesBySym.get(a.sym) || new Set<string>();
-    set.add(dIst);
-    datesBySym.set(a.sym, set);
-    if (a.optionType && a.strike) {
-      optionUnderlyings.add(a.sym);
-      if (a.optionInstrumentKey) {
-        optKeyDates.set(`${a.optionInstrumentKey}|${dIst}`, a.optionInstrumentKey);
+    const saved = a.savedOutcome;
+    const hasSavedLegs = Boolean(saved && Array.isArray(saved.legs) && saved.legs.length > 0);
+    if (hasSavedLegs && (saved!.finalized || !forceRefresh)) {
+      reusedAlerts.push(a);
+      trades.push(...saved!.legs!);
+    } else {
+      alertsToFetch.push(a);
+    }
+  }
+
+  let smSource: PostMarketAnalysisResponse['source'] = selectedAlerts[0]?.source || 'yahoo';
+  const quoteBySym = new Map<string, { ltp: number; high: number; low: number; pct: number }>();
+  let lotMap = new Map<string, number>();
+  const liveChains = new Map<string, Map<string, number>>();
+  const symCandlesMap = new Map<string, Candle[]>();
+  const optCandlesMap = new Map<string, Candle[]>();
+
+  if (alertsToFetch.length > 0) {
+    const [sm, fetchedLotMap] = await Promise.all([
+      getSmartMoneySnapshot(),
+      getFnoLotSizeMap().catch(() => new Map<string, number>()),
+    ]);
+    smSource = sm.source;
+    lotMap = fetchedLotMap;
+
+    for (const ix of sm.indices) {
+      quoteBySym.set(ix.symbol, { ltp: ix.ltp, high: ix.high, low: ix.low, pct: ix.pct });
+    }
+    for (const st of sm.stocks) {
+      quoteBySym.set(st.sym, { ltp: st.ltp, high: st.high, low: st.low, pct: st.pct });
+    }
+
+    const optionUnderlyings = new Set<string>();
+    const uniqueSyms = new Set<string>();
+    const datesBySym = new Map<string, Set<string>>();
+    const optKeyDates = new Map<string, string>();
+
+    for (const a of alertsToFetch) {
+      uniqueSyms.add(a.sym);
+      const dIst = a.sessionDate || toIstDateStr(a.time);
+      const set = datesBySym.get(a.sym) || new Set<string>();
+      set.add(dIst);
+      datesBySym.set(a.sym, set);
+      if (a.optionType && a.strike) {
+        optionUnderlyings.add(a.sym);
+        if (a.optionInstrumentKey) {
+          optKeyDates.set(`${a.optionInstrumentKey}|${dIst}`, a.optionInstrumentKey);
+        }
+      }
+    }
+
+    if (isUpstoxConfigured() && optionUnderlyings.size > 0) {
+      const uList = [...optionUnderlyings];
+      for (let i = 0; i < uList.length; i += 6) {
+        await Promise.all(
+          uList.slice(i, i + 6).map(async (uSym) => {
+            try {
+              const chain = await getOptionChain(uSym);
+              const legMap = new Map<string, number>();
+              for (const r of chain.rows) {
+                if (r.call.ltp > 0) legMap.set(`${r.strike}:CE`, r.call.ltp);
+                if (r.put.ltp > 0) legMap.set(`${r.strike}:PE`, r.put.ltp);
+              }
+              liveChains.set(uSym, legMap);
+            } catch {
+              // Fallback to intraday candles / delta-estimated below
+            }
+          })
+        );
+      }
+    }
+
+    const symsArr = [...uniqueSyms];
+    for (let i = 0; i < symsArr.length; i += 6) {
+      const batch = symsArr.slice(i, i + 6);
+      await Promise.all(
+        batch.map(async (sym) => {
+          const candles = await fetchSymbolIntradayCandles(sym, datesBySym.get(sym) || new Set([todayIst]));
+          symCandlesMap.set(sym, candles);
+        })
+      );
+    }
+
+    if (isUpstoxConfigured() && optKeyDates.size > 0) {
+      const entries = [...optKeyDates.entries()];
+      for (let i = 0; i < entries.length; i += 6) {
+        await Promise.all(
+          entries.slice(i, i + 6).map(async ([compoundKey, instrKey]) => {
+            const dateIst = compoundKey.split('|')[1];
+            const candles = await fetchOptionKeyCandles(instrKey, dateIst);
+            optCandlesMap.set(compoundKey, candles);
+          })
+        );
       }
     }
   }
 
-  const liveChains = new Map<string, Map<string, number>>();
-  if (isUpstoxConfigured() && optionUnderlyings.size > 0) {
-    const uList = [...optionUnderlyings];
-    for (let i = 0; i < uList.length; i += 6) {
-      await Promise.all(
-        uList.slice(i, i + 6).map(async (uSym) => {
-          try {
-            const chain = await getOptionChain(uSym);
-            const legMap = new Map<string, number>();
-            for (const r of chain.rows) {
-              if (r.call.ltp > 0) legMap.set(`${r.strike}:CE`, r.call.ltp);
-              if (r.put.ltp > 0) legMap.set(`${r.strike}:PE`, r.put.ltp);
-            }
-            liveChains.set(uSym, legMap);
-          } catch {
-            // Fallback to intraday candles / delta-estimated below
-          }
-        })
-      );
-    }
-  }
-
-  const symCandlesMap = new Map<string, Candle[]>();
-  const symsArr = [...uniqueSyms];
-  for (let i = 0; i < symsArr.length; i += 6) {
-    const batch = symsArr.slice(i, i + 6);
-    await Promise.all(
-      batch.map(async (sym) => {
-        const candles = await fetchSymbolIntradayCandles(sym, datesBySym.get(sym) || new Set([todayIst]));
-        symCandlesMap.set(sym, candles);
-      })
-    );
-  }
-
-  const optCandlesMap = new Map<string, Candle[]>();
-  if (isUpstoxConfigured() && optKeyDates.size > 0) {
-    const entries = [...optKeyDates.entries()];
-    for (let i = 0; i < entries.length; i += 6) {
-      await Promise.all(
-        entries.slice(i, i + 6).map(async ([compoundKey, instrKey]) => {
-          const dateIst = compoundKey.split('|')[1];
-          const candles = await fetchOptionKeyCandles(instrKey, dateIst);
-          optCandlesMap.set(compoundKey, candles);
-        })
-      );
-    }
-  }
-
-  const trades: PostMarketTradeAudit[] = [];
-
-  for (const alert of selectedAlerts) {
+  for (const alert of alertsToFetch) {
     const instType = inferInstrumentType(alert);
     const q = quoteBySym.get(alert.sym);
     const entryPrice = round2(alert.entryPrice && alert.entryPrice > 0 ? alert.entryPrice : alert.ltp);
@@ -929,6 +1046,7 @@ export async function runPostMarketAnalysis(
         ? Math.max(1, Math.round(entryPrice * lotSize))
         : Math.max(1, Math.round((alert.underlyingEntry || entryPrice) * lotSize * 0.2));
 
+    const alertTrades: PostMarketTradeAudit[] = [];
     for (const leg of legs) {
       const signedPoints =
         alert.side === 'BUY'
@@ -958,7 +1076,7 @@ export async function runPostMarketAnalysis(
         verdictNote = `${prefix}Trading near entry ₹${entryPrice.toLocaleString('en-IN')} — awaiting SL or T1 trigger.`;
       }
 
-      trades.push({
+      const row: PostMarketTradeAudit = {
         alertId: leg.isReentry ? `${alert.id}::reentry` : alert.id,
         parentAlertId: leg.isReentry ? alert.id : undefined,
         legNumber: leg.legNumber,
@@ -997,7 +1115,52 @@ export async function runPostMarketAnalysis(
         verdictNote,
         priceMode,
         title: alert.title,
-      });
+      };
+      alertTrades.push(row);
+      trades.push(row);
+    }
+
+    if (alertTrades.length > 0) {
+      const primary = alertTrades[0];
+      const reentry = alertTrades.length > 1 ? alertTrades[alertTrades.length - 1] : null;
+      const isPastSession = dateIst < todayIst;
+      const isEodClosed = dateIst === todayIst && istMins >= 15 * 60 + 35 && currentMarketStatus !== 'open';
+      const primaryClosed = primary.outcome === 'SL_HIT' || primary.outcome === 'TARGET_2';
+      const reentryClosed = !reentry || reentry.outcome === 'SL_HIT' || reentry.outcome === 'TARGET_2';
+      const finalized = isPastSession || isEodClosed || (primaryClosed && reentryClosed);
+      const prevOutcome = alert.savedOutcome;
+      const persisted: PersistedAlertOutcome = {
+        status: primary.outcome,
+        outcomeLabel: primary.outcomeLabel,
+        slHitTime: primary.slHitTime,
+        t1HitTime: primary.t1HitTime,
+        t2HitTime: primary.t2HitTime,
+        exitPrice: primary.exitPrice,
+        currentPrice: primary.currentPrice,
+        pointsMove: primary.pointsMove,
+        pctMove: primary.pctMove,
+        lotSize: primary.lotSize,
+        oneLotCapital: primary.oneLotCapital,
+        oneLotPnl: primary.oneLotPnl,
+        oneLotRoiPct: primary.oneLotRoiPct,
+        dayHigh: primary.dayHigh,
+        dayLow: primary.dayLow,
+        priceMode: primary.priceMode,
+        verdictNote: primary.verdictNote,
+        finalized,
+        lastCheckedAt: new Date().toISOString(),
+        slNotified: prevOutcome?.slNotified ?? false,
+        t1Notified: prevOutcome?.t1Notified ?? false,
+        t2Notified: prevOutcome?.t2Notified ?? false,
+        legs: alertTrades,
+      };
+      alert.savedOutcome = persisted;
+      const poolItem = poolById.get(alert.id);
+      if (poolItem) {
+        poolItem.sessionDate = poolItem.sessionDate || dateIst;
+        poolItem.savedOutcome = persisted;
+      }
+      updateJournalOutcome(alert.id, persisted);
     }
   }
 
@@ -1149,11 +1312,23 @@ export async function runPostMarketAnalysis(
   const profitFactor = grossLoss > 0 ? round2(grossProfit / grossLoss) : grossProfit > 0 ? 9.99 : null;
   const avgPnlPerTrade = trades.length > 0 ? Math.round(totalOneLotPnl / trades.length) : 0;
 
+  let finalizedCount = 0;
+  let openCount = 0;
+  for (const a of selectedAlerts) {
+    if (a.savedOutcome?.finalized) finalizedCount++;
+    else openCount++;
+  }
+
   return {
     analyzedAt: new Date().toISOString(),
-    sessionDate: scope === 'today' ? todayIst : selectedAlerts[0] ? toIstDateStr(selectedAlerts[0].time) : todayIst,
-    marketStatus: getMarketStatus(),
-    source: sm.source,
+    sessionDate:
+      scope === 'today'
+        ? todayIst
+        : selectedAlerts[0]
+          ? selectedAlerts[0].sessionDate || toIstDateStr(selectedAlerts[0].time)
+          : todayIst,
+    marketStatus: currentMarketStatus,
+    source: smSource,
     summary: {
       totalAlerts: trades.length,
       uniqueInstruments: stockGroupMap.size,
@@ -1188,6 +1363,8 @@ export async function runPostMarketAnalysis(
     deliveryFilter,
     excludedUnsentCount,
     excludedExitCount,
+    finalizedCount,
+    openCount,
   };
 }
 
@@ -1476,4 +1653,134 @@ export function startPostMarketScheduler(
       }).catch(() => {});
     }
   }, 30_000);
+}
+
+function buildOutcomeHitTelegramHtml(
+  alert: TriggeredAlert,
+  outcome: PersistedAlertOutcome,
+  hitType: 'SL' | 'T1' | 'T2'
+): string {
+  const label = escapeHtml(alert.contractLabel || alert.sym);
+  const entry = round2(alert.entryPrice && alert.entryPrice > 0 ? alert.entryPrice : alert.ltp);
+  const header =
+    hitType === 'T2'
+      ? `<b>🎯 TARGET 2 HIT · ${label}</b>`
+      : hitType === 'T1'
+        ? `<b>✅ TARGET 1 HIT · ${label}</b>`
+        : `<b>🛑 STOP LOSS HIT · ${label}</b>`;
+  const hitTime =
+    hitType === 'T2' ? outcome.t2HitTime : hitType === 'T1' ? outcome.t1HitTime : outcome.slHitTime;
+  const hitLevel =
+    hitType === 'T2'
+      ? alert.target2 ?? outcome.exitPrice
+      : hitType === 'T1'
+        ? alert.target1 ?? outcome.exitPrice
+        : alert.stopLoss ?? outcome.exitPrice;
+  const pnlStr = fmtSignedInr(outcome.oneLotPnl);
+  const lines = [
+    header,
+    `Side: <b>${alert.side}</b> · Hit at: <b>${escapeHtml(hitTime || '—')} IST</b>`,
+    `Entry: ₹${entry.toLocaleString('en-IN')} · ${hitType} Level: <b>₹${Number(hitLevel).toLocaleString('en-IN')}</b>`,
+    `1-Lot P&amp;L (${outcome.lotSize} qty): <b>${pnlStr}</b> (${outcome.pctMove >= 0 ? '+' : ''}${outcome.pctMove.toFixed(2)}%)`,
+    `<i>${escapeHtml(outcome.verdictNote)}</i>`,
+  ];
+  return lines.join('\n');
+}
+
+export async function trackOpenAlertsAndNotify(
+  alertsPool: TriggeredAlert[],
+  enqueueTelegram: (html: string) => void,
+  options?: { notifyTelegram?: boolean }
+): Promise<{ checkedCount: number; notifiedCount: number }> {
+  if (outcomeTrackerRunning) return { checkedCount: 0, notifiedCount: 0 };
+  outcomeTrackerRunning = true;
+  let notifiedCount = 0;
+
+  try {
+    loadJournalOnce();
+    const todayIst = getIstParts().dateStr;
+    const candidatesMap = new Map<string, TriggeredAlert>();
+    for (const a of alertsPool) {
+      if (!isExitNotification(a) && a.telegramSent && (a.sessionDate || toIstDateStr(a.time)) === todayIst) {
+        candidatesMap.set(a.id, a);
+      }
+    }
+    for (const a of journal) {
+      if (
+        !candidatesMap.has(a.id) &&
+        !isExitNotification(a) &&
+        a.telegramSent &&
+        (a.sessionDate || toIstDateStr(a.time)) === todayIst
+      ) {
+        candidatesMap.set(a.id, a);
+      }
+    }
+
+    const openAlerts = [...candidatesMap.values()].filter((a) => !a.savedOutcome?.finalized);
+    if (openAlerts.length === 0) {
+      return { checkedCount: 0, notifiedCount: 0 };
+    }
+
+    await runPostMarketAnalysis(alertsPool, 'today', { deliveryFilter: 'sent', forceRefresh: true });
+
+    const shouldNotify = options?.notifyTelegram !== false;
+    if (!shouldNotify) {
+      return { checkedCount: openAlerts.length, notifiedCount: 0 };
+    }
+
+    for (const orig of openAlerts) {
+      const updated = journal.find((j) => j.id === orig.id) || orig;
+      const outcome = updated.savedOutcome;
+      if (!outcome) continue;
+
+      if (outcome.t2HitTime && !outcome.t2Notified) {
+        const toMark: Array<'slNotified' | 't1Notified' | 't2Notified'> = ['t2Notified'];
+        if (outcome.t1HitTime && !outcome.t1Notified) toMark.push('t1Notified');
+        markJournalOutcomeNotified(updated.id, toMark, alertsPool);
+        enqueueTelegram(buildOutcomeHitTelegramHtml(updated, outcome, 'T2'));
+        notifiedCount++;
+      } else if (outcome.t1HitTime && !outcome.t1Notified) {
+        markJournalOutcomeNotified(updated.id, ['t1Notified'], alertsPool);
+        enqueueTelegram(buildOutcomeHitTelegramHtml(updated, outcome, 'T1'));
+        notifiedCount++;
+      }
+
+      if (outcome.slHitTime && !outcome.slNotified) {
+        markJournalOutcomeNotified(updated.id, ['slNotified'], alertsPool);
+        enqueueTelegram(buildOutcomeHitTelegramHtml(updated, outcome, 'SL'));
+        notifiedCount++;
+      }
+    }
+
+    return { checkedCount: openAlerts.length, notifiedCount };
+  } finally {
+    outcomeTrackerRunning = false;
+  }
+}
+
+export function startOutcomeTrackerScheduler(
+  getAlertsPool: () => TriggeredAlert[],
+  getConfig: () => { telegramEnabled: boolean },
+  enqueueTelegram: (html: string) => void
+) {
+  if (outcomeTrackerStarted) return;
+  outcomeTrackerStarted = true;
+
+  setInterval(() => {
+    const ist = getIstParts();
+    if (ist.dayOfWeek === 0 || ist.dayOfWeek === 6) return;
+    const mins = ist.hour * 60 + ist.minute;
+    const inMarketWindow = mins >= 9 * 60 && mins <= 15 * 60 + 35;
+    const needsEodFinalize = mins > 15 * 60 + 35 && mins <= 16 * 60 && lastEodFinalizeDateIst !== ist.dateStr;
+
+    if (!inMarketWindow && !needsEodFinalize) return;
+    if (needsEodFinalize) {
+      lastEodFinalizeDateIst = ist.dateStr;
+    }
+
+    const cfg = getConfig();
+    trackOpenAlertsAndNotify(getAlertsPool(), enqueueTelegram, {
+      notifyTelegram: cfg.telegramEnabled,
+    }).catch(() => {});
+  }, 60_000);
 }
