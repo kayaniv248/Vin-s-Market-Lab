@@ -254,6 +254,68 @@ function parseHhMmToMins(raw: string | undefined, fallbackMins: number): { mins:
   return { mins: Number(m[1]) * 60 + Number(m[2]), label: `${m[1]}:${m[2]}` };
 }
 
+export async function runDueMorningSchedules(
+  flags: {
+    preMarketBattlePlan: boolean;
+    preMarketBattlePlanTime: string;
+    morningTokenCheck: boolean;
+    morningTokenCheckTime: string;
+    morningBrief: boolean;
+    morningBriefTime: string;
+    telegramEnabled: boolean;
+  },
+  sendTelegram: (html: string) => Promise<{ ok: boolean; error?: string }>,
+  sendBattlePlan?: () => Promise<{ ok: boolean; error?: string }>
+): Promise<string[]> {
+  const triggered: string[] = [];
+  const { dateStr, day, mins } = getIstParts();
+  // Weekdays only (Mon=1 .. Fri=5)
+  if (day === 0 || day === 6) return triggered;
+  if (!flags.telegramEnabled) return triggered;
+
+  const jobs: Promise<void>[] = [];
+
+  // Pre-Market Battle Plan (default 08:55 IST, 5-min window)
+  if (flags.preMarketBattlePlan && sendBattlePlan) {
+    const target = parseHhMmToMins(flags.preMarketBattlePlanTime, 8 * 60 + 55);
+    const runKey = `${dateStr}@${target.label}`;
+    if (mins >= target.mins && mins <= target.mins + 4 && lastBattlePlanKey !== runKey) {
+      lastBattlePlanKey = runKey;
+      triggered.push('preMarketBattlePlan');
+      jobs.push(sendBattlePlan().then(() => {}).catch(() => {}));
+    }
+  }
+
+  // Daily Broker Token Expiry Check (default 09:00 IST, 5-min window)
+  if (flags.morningTokenCheck) {
+    const target = parseHhMmToMins(flags.morningTokenCheckTime, 9 * 60);
+    const runKey = `${dateStr}@${target.label}`;
+    if (mins >= target.mins && mins <= target.mins + 4 && lastTokenPingKey !== runKey) {
+      lastTokenPingKey = runKey;
+      state.lastTokenPingDate = dateStr;
+      triggered.push('morningTokenCheck');
+      jobs.push(runTokenCheckAndNotify(sendTelegram, { notifyTelegram: true }).then(() => {}).catch(() => {}));
+    }
+  }
+
+  // Opening Bell Market Brief (default 09:16 IST, 5-min window)
+  if (flags.morningBrief) {
+    const target = parseHhMmToMins(flags.morningBriefTime, 9 * 60 + 16);
+    const runKey = `${dateStr}@${target.label}`;
+    if (mins >= target.mins && mins <= target.mins + 4 && lastBriefKey !== runKey) {
+      lastBriefKey = runKey;
+      state.lastBriefDate = dateStr;
+      triggered.push('morningBrief');
+      jobs.push(sendOpeningBellBrief(sendTelegram).then(() => {}).catch(() => {}));
+    }
+  }
+
+  if (jobs.length > 0) {
+    await Promise.allSettled(jobs);
+  }
+  return triggered;
+}
+
 export function startMorningScheduler(
   getFlags: () => {
     preMarketBattlePlan: boolean;
@@ -274,43 +336,6 @@ export function startMorningScheduler(
   verifyUpstoxTokenHealth().catch(() => {});
 
   setInterval(() => {
-    const { dateStr, day, mins } = getIstParts();
-    // Weekdays only (Mon=1 .. Fri=5)
-    if (day === 0 || day === 6) return;
-
-    const flags = getFlags();
-    if (!flags.telegramEnabled) return;
-
-    // Pre-Market Battle Plan (default 08:55 IST, 5-min window)
-    if (flags.preMarketBattlePlan && sendBattlePlan) {
-      const target = parseHhMmToMins(flags.preMarketBattlePlanTime, 8 * 60 + 55);
-      const runKey = `${dateStr}@${target.label}`;
-      if (mins >= target.mins && mins <= target.mins + 4 && lastBattlePlanKey !== runKey) {
-        lastBattlePlanKey = runKey;
-        sendBattlePlan().catch(() => {});
-      }
-    }
-
-    // Daily Broker Token Expiry Check (default 09:00 IST, 5-min window)
-    if (flags.morningTokenCheck) {
-      const target = parseHhMmToMins(flags.morningTokenCheckTime, 9 * 60);
-      const runKey = `${dateStr}@${target.label}`;
-      if (mins >= target.mins && mins <= target.mins + 4 && lastTokenPingKey !== runKey) {
-        lastTokenPingKey = runKey;
-        state.lastTokenPingDate = dateStr;
-        runTokenCheckAndNotify(sendTelegram, { notifyTelegram: true }).catch(() => {});
-      }
-    }
-
-    // Opening Bell Market Brief (default 09:16 IST, 5-min window)
-    if (flags.morningBrief) {
-      const target = parseHhMmToMins(flags.morningBriefTime, 9 * 60 + 16);
-      const runKey = `${dateStr}@${target.label}`;
-      if (mins >= target.mins && mins <= target.mins + 4 && lastBriefKey !== runKey) {
-        lastBriefKey = runKey;
-        state.lastBriefDate = dateStr;
-        sendOpeningBellBrief(sendTelegram).catch(() => {});
-      }
-    }
+    runDueMorningSchedules(getFlags(), sendTelegram, sendBattlePlan).catch(() => {});
   }, 30000);
 }

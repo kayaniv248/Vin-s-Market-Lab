@@ -741,6 +741,24 @@ function parseHhMm(raw: string | undefined, fallbackMins: number): { mins: numbe
   return { mins: Number(m[1]) * 60 + Number(m[2]), label: `${m[1]}:${m[2]}` };
 }
 
+export async function runDueTomorrowOutlookSchedule(
+  cfg: { tomorrowOutlook: boolean; tomorrowOutlookTime?: string; telegramEnabled: boolean },
+  sendOutlook: () => Promise<{ ok: boolean; error?: string }>
+): Promise<boolean> {
+  const { dateStr, day, mins } = getIstParts();
+  if (day === 0 || day === 6) return false;
+  if (!cfg.telegramEnabled || !cfg.tomorrowOutlook) return false;
+
+  const target = parseHhMm(cfg.tomorrowOutlookTime, 19 * 60 + 30);
+  const runKey = `${dateStr}@${target.label}`;
+  if (mins >= target.mins && mins <= target.mins + 9 && lastOutlookRunKey !== runKey) {
+    lastOutlookRunKey = runKey;
+    await sendOutlook().catch(() => {});
+    return true;
+  }
+  return false;
+}
+
 export function startTomorrowOutlookScheduler(
   getConfig: () => { tomorrowOutlook: boolean; tomorrowOutlookTime?: string; telegramEnabled: boolean },
   sendOutlook: () => Promise<{ ok: boolean; error?: string }>
@@ -749,16 +767,6 @@ export function startTomorrowOutlookScheduler(
   outlookSchedulerStarted = true;
 
   setInterval(() => {
-    const { dateStr, day, mins } = getIstParts();
-    if (day === 0 || day === 6) return;
-    const cfg = getConfig();
-    if (!cfg.telegramEnabled || !cfg.tomorrowOutlook) return;
-
-    const target = parseHhMm(cfg.tomorrowOutlookTime, 19 * 60 + 30);
-    const runKey = `${dateStr}@${target.label}`;
-    if (mins >= target.mins && mins <= target.mins + 9 && lastOutlookRunKey !== runKey) {
-      lastOutlookRunKey = runKey;
-      sendOutlook().catch(() => {});
-    }
+    runDueTomorrowOutlookSchedule(getConfig(), sendOutlook).catch(() => {});
   }, 30000);
 }

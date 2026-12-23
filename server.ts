@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import http from 'http';
 import path from 'path';
@@ -36,6 +37,7 @@ import {
   clearAlertHistory,
   deleteCustomAlertRule,
   discoverTelegramSubscribers,
+  ensureAlertsHydrated,
   getAlertsState,
   getPostMarketAudit,
   getPostMarketPreviewImage,
@@ -44,6 +46,7 @@ import {
   getTelegramBotUsername,
   probeTelegramBot,
   runAlertScan,
+  runBackgroundCronTick,
   sendTelegramOtpToPrimary,
   sendTestTelegramAlert,
   startAlertScanner,
@@ -55,6 +58,8 @@ import {
   updateAlertConfig,
   verifyTelegramChatTarget,
 } from './server/alerts.ts';
+import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import { getOrCreateUser } from './src/db/users.ts';
 import { verifyUpstoxTokenHealth } from './server/morningBrief.ts';
 import { getOptionChain, searchOptionUnderlyings } from './server/options.ts';
 import { getOptionBuySellSignals } from './server/optionSignals.ts';
@@ -828,11 +833,28 @@ async function startServer() {
     return state;
   };
 
-  app.get('/api/alerts', requireAccessWhenLocked, (req, res) => {
+  // Firebase Auth user sync endpoint (Cloud SQL users table)
+  app.get('/api/cloud-auth/me', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const email = req.user!.email ?? '';
+      const user = await getOrCreateUser(uid, email);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ user: { id: user.id, uid: user.uid, email: user.email } });
+    } catch (error: unknown) {
+      console.error('Failed to sync authenticated user:', error);
+      const message = error instanceof Error ? error.message : 'Failed to sync user';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/alerts', requireAccessWhenLocked, async (req, res) => {
+    await ensureAlertsHydrated();
     res.json(serializeAlertsStateFor(req));
   });
 
-  app.post('/api/alerts/rules', requireAccessWhenLocked, (req, res) => {
+  app.post('/api/alerts/rules', requireAccessWhenLocked, async (req, res) => {
+    await ensureAlertsHydrated();
     const body = req.body || {};
     const sym = cleanSym(body.sym, '');
     if (!sym) return res.status(400).json({ error: 'Enter a valid NSE symbol (e.g. RELIANCE, HAL, NIFTY).' });
@@ -847,7 +869,8 @@ async function startServer() {
     res.status(201).json({ rule, state: serializeAlertsStateFor(req) });
   });
 
-  app.delete('/api/alerts/rules/:id', requireAccessWhenLocked, (req, res) => {
+  app.delete('/api/alerts/rules/:id', requireAccessWhenLocked, async (req, res) => {
+    await ensureAlertsHydrated();
     const id = String(req.params.id || '').slice(0, 64);
     const removed = deleteCustomAlertRule(id);
     if (!removed) return res.status(404).json({ error: 'Alert rule not found' });
@@ -884,6 +907,7 @@ async function startServer() {
     const delivery = req.query.delivery === 'all' ? 'all' : 'sent';
     const forceRefresh = req.query.refresh === '1';
     try {
+      await ensureAlertsHydrated();
       const data = await getPostMarketAudit(scope, delivery, forceRefresh);
       res.setHeader('Cache-Control', 'no-store');
       res.json(data);
@@ -897,6 +921,7 @@ async function startServer() {
     const label = typeof req.query.label === 'string' ? req.query.label.slice(0, 40) : undefined;
     const delivery = req.query.delivery === 'all' ? 'all' : 'sent';
     try {
+      await ensureAlertsHydrated();
       const png = await getPostMarketPreviewImage(type, label, delivery);
       if (!png) {
         return res.status(404).json({ error: 'No logged post-market trades available to render yet.' });
@@ -912,6 +937,7 @@ async function startServer() {
   app.post('/api/postmarket/send-telegram', requireAdmin, actionLimiter, async (req, res) => {
     const delivery = req.body?.delivery === 'all' ? 'all' : 'sent';
     try {
+      await ensureAlertsHydrated();
       const result = await triggerPostMarketTelegramReport(delivery);
       res.status(result.ok ? 200 : 400).json(result);
     } catch (err: any) {
@@ -956,6 +982,38 @@ async function startServer() {
       res.status(502).json({ error: err?.message || 'Opening Bell brief failed' });
     }
   });
+
+  // External scheduler endpoint (cron-job.org / UptimeRobot / GitHub Actions) protected by CRON_SECRET
+  const handleCronTick: express.RequestHandler = async (req, res) => {
+    const expected = (process.env.CRON_SECRET || '').trim();
+    if (!expected) {
+      return res.status(503).json({
+        ok: false,
+        error: 'CRON_SECRET is not configured. Add CRON_SECRET in AI Studio Settings → Secrets first.',
+      });
+    }
+    const headerSecret = String(req.headers['x-cron-secret'] || '').trim();
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerSecret = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const querySecret = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+    const provided = headerSecret || bearerSecret || querySecret;
+
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(401).json({ ok: false, error: 'Invalid CRON_SECRET.' });
+    }
+
+    try {
+      const summary = await runBackgroundCronTick();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(summary);
+    } catch (err: any) {
+      res.status(502).json({ ok: false, error: err?.message || 'Background cron tick failed' });
+    }
+  };
+  app.get('/api/cron/tick', actionLimiter, handleCronTick);
+  app.post('/api/cron/tick', actionLimiter, handleCronTick);
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

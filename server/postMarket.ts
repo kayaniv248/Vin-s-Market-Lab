@@ -22,6 +22,15 @@ import {
   renderStockAuditPng,
 } from './postMarketImage.ts';
 import { getFnoLotSizeMap, getUpstoxToken, isUpstoxConfigured } from './upstox.ts';
+import {
+  dbClearAlerts,
+  dbGetAppState,
+  dbLoadAlerts,
+  dbMarkAlertsTelegramSent,
+  dbSaveAlertOutcome,
+  dbSetAppState,
+  dbUpsertAlert,
+} from '../src/db/journal.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.resolve(__dirname, '..', 'data');
@@ -36,6 +45,28 @@ let postMarketSchedulerStarted = false;
 let outcomeTrackerStarted = false;
 let outcomeTrackerRunning = false;
 let lastEodFinalizeDateIst: string | null = null;
+let dbHydrated = false;
+let dbHydratePromise: Promise<void> | null = null;
+const pendingDbWrites = new Set<Promise<unknown>>();
+
+function trackDbWrite(p: Promise<unknown>) {
+  const safe = p.catch((err) => {
+    console.error('Cloud SQL background write failed:', err);
+  });
+  pendingDbWrites.add(safe);
+  safe.finally(() => {
+    pendingDbWrites.delete(safe);
+  });
+}
+
+export async function flushPendingJournalDbWrites(timeoutMs = 10_000): Promise<void> {
+  if (pendingDbWrites.size === 0) return;
+  const race = Promise.race([
+    Promise.allSettled([...pendingDbWrites]),
+    new Promise((r) => setTimeout(r, timeoutMs)),
+  ]);
+  await race;
+}
 
 interface CandleCacheEntry {
   candles: Candle[];
@@ -110,6 +141,63 @@ export function getJournalAlerts(): TriggeredAlert[] {
   return [...journal];
 }
 
+export async function hydrateJournalFromDb(): Promise<void> {
+  loadJournalOnce();
+  if (dbHydrated) return;
+  if (dbHydratePromise) return dbHydratePromise;
+  dbHydratePromise = (async () => {
+    try {
+      const [dbRows, schedState] = await Promise.all([
+        dbLoadAlerts(MAX_JOURNAL_ENTRIES),
+        dbGetAppState<{ lastReportDateIst?: string | null; lastEodFinalizeDateIst?: string | null }>('postmarket_schedule'),
+      ]);
+
+      if (schedState) {
+        if (typeof schedState.lastReportDateIst === 'string' && !lastReportDateIst) {
+          lastReportDateIst = schedState.lastReportDateIst;
+        }
+        if (typeof schedState.lastEodFinalizeDateIst === 'string' && !lastEodFinalizeDateIst) {
+          lastEodFinalizeDateIst = schedState.lastEodFinalizeDateIst;
+        }
+      }
+
+      if (dbRows.length > 0) {
+        const merged = new Map<string, TriggeredAlert>();
+        for (const a of dbRows) {
+          merged.set(a.id, { ...a, sessionDate: a.sessionDate || toIstDateStr(a.time) });
+        }
+        for (const a of journal) {
+          const existing = merged.get(a.id);
+          if (!existing) {
+            merged.set(a.id, { ...a, sessionDate: a.sessionDate || toIstDateStr(a.time) });
+          } else {
+            if (a.telegramSent && !existing.telegramSent) existing.telegramSent = true;
+            if (
+              a.savedOutcome &&
+              (!existing.savedOutcome ||
+                (a.savedOutcome.finalized && !existing.savedOutcome.finalized) ||
+                Date.parse(a.savedOutcome.lastCheckedAt || '') >
+                  Date.parse(existing.savedOutcome.lastCheckedAt || ''))
+            ) {
+              existing.savedOutcome = a.savedOutcome;
+            }
+          }
+        }
+        journal = [...merged.values()]
+          .sort((a, b) => Date.parse(b.time) - Date.parse(a.time))
+          .slice(0, MAX_JOURNAL_ENTRIES);
+        saveJournal();
+      }
+      dbHydrated = true;
+    } catch (err) {
+      console.error('Could not hydrate alert journal from Cloud SQL:', err);
+    } finally {
+      dbHydratePromise = null;
+    }
+  })();
+  return dbHydratePromise;
+}
+
 export function recordAlertInJournal(alert: TriggeredAlert) {
   loadJournalOnce();
   const label = alert.contractLabel || alert.sym;
@@ -140,25 +228,32 @@ export function recordAlertInJournal(alert: TriggeredAlert) {
     journal.length = MAX_JOURNAL_ENTRIES;
   }
   saveJournal();
+  trackDbWrite(dbUpsertAlert(alert));
 }
 
 export function updateJournalTelegramSent(ids: string[], sent: boolean) {
   if (!ids.length) return;
   loadJournalOnce();
   const idSet = new Set(ids);
+  const byId = new Map<string, TriggeredAlert>();
   let changed = false;
   for (const a of journal) {
     if (idSet.has(a.id) && a.telegramSent !== sent) {
       a.telegramSent = sent;
+      byId.set(a.id, a);
       changed = true;
     }
   }
-  if (changed) saveJournal();
+  if (changed) {
+    saveJournal();
+    trackDbWrite(dbMarkAlertsTelegramSent([...byId.keys()], byId));
+  }
 }
 
 export function updateJournalOutcome(alertId: string, outcome: PersistedAlertOutcome) {
   loadJournalOnce();
   let changed = false;
+  let updatedItem: TriggeredAlert | null = null;
   for (const a of journal) {
     if (a.id === alertId) {
       const prev = a.savedOutcome;
@@ -168,11 +263,17 @@ export function updateJournalOutcome(alertId: string, outcome: PersistedAlertOut
         t1Notified: outcome.t1Notified ?? prev?.t1Notified ?? false,
         t2Notified: outcome.t2Notified ?? prev?.t2Notified ?? false,
       };
+      updatedItem = a;
       changed = true;
       break;
     }
   }
-  if (changed) saveJournal();
+  if (changed) {
+    saveJournal();
+    if (updatedItem && updatedItem.savedOutcome) {
+      trackDbWrite(dbSaveAlertOutcome(alertId, updatedItem, updatedItem.savedOutcome));
+    }
+  }
 }
 
 export function markJournalOutcomeNotified(
@@ -183,6 +284,7 @@ export function markJournalOutcomeNotified(
   if (!fields.length) return;
   loadJournalOnce();
   let changed = false;
+  let updatedItem: TriggeredAlert | null = null;
   for (const a of journal) {
     if (a.id === alertId && a.savedOutcome) {
       for (const f of fields) {
@@ -191,6 +293,7 @@ export function markJournalOutcomeNotified(
           changed = true;
         }
       }
+      updatedItem = a;
       break;
     }
   }
@@ -204,13 +307,19 @@ export function markJournalOutcomeNotified(
       }
     }
   }
-  if (changed) saveJournal();
+  if (changed) {
+    saveJournal();
+    if (updatedItem && updatedItem.savedOutcome) {
+      trackDbWrite(dbSaveAlertOutcome(alertId, updatedItem, updatedItem.savedOutcome));
+    }
+  }
 }
 
 export function clearAlertJournal() {
   loadJournalOnce();
   journal = [];
   saveJournal();
+  trackDbWrite(dbClearAlerts());
 }
 
 export function isExitNotification(alert: TriggeredAlert): boolean {
@@ -733,7 +842,7 @@ export async function runPostMarketAnalysis(
   scope: 'today' | 'all' = 'today',
   options?: { deliveryFilter?: 'sent' | 'all'; forceRefresh?: boolean }
 ): Promise<PostMarketAnalysisResponse> {
-  loadJournalOnce();
+  await hydrateJournalFromDb();
   const deliveryFilter: 'sent' | 'all' = options?.deliveryFilter === 'all' ? 'all' : 'sent';
   const forceRefresh = Boolean(options?.forceRefresh);
 
@@ -1619,6 +1728,41 @@ export async function renderPostMarketPreviewPng(
   });
 }
 
+export async function runDuePostMarketSchedule(
+  getAlertsPool: () => TriggeredAlert[],
+  cfg: { postMarketReport: boolean; postMarketReportTime?: string; telegramEnabled: boolean },
+  sendTelegramText: (html: string) => Promise<{ ok: boolean; error?: string }>,
+  sendTelegramPhoto?: (
+    png: Buffer,
+    captionHtml?: string,
+    opts?: { filename?: string }
+  ) => Promise<{ ok: boolean; error?: string }>
+): Promise<boolean> {
+  const ist = getIstParts();
+  if (ist.dayOfWeek === 0 || ist.dayOfWeek === 6) return false;
+  if (!cfg.postMarketReport || !cfg.telegramEnabled) return false;
+
+  const rawTime = String(cfg.postMarketReportTime || '16:00').trim();
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(rawTime);
+  const targetMins = m ? Number(m[1]) * 60 + Number(m[2]) : 16 * 60;
+  const targetLabel = m ? `${m[1]}:${m[2]}` : '16:00';
+  const runKey = `${ist.dateStr}@${targetLabel}`;
+  const mins = ist.hour * 60 + ist.minute;
+
+  // Automatically run & send Summary + Individual Stock PNGs within 15-min window from scheduled IST time
+  if (mins >= targetMins && mins <= targetMins + 14 && lastReportDateIst !== runKey) {
+    lastReportDateIst = runKey;
+    trackDbWrite(
+      dbSetAppState('postmarket_schedule', { lastReportDateIst, lastEodFinalizeDateIst })
+    );
+    await sendPostMarketTelegramReport(getAlertsPool(), sendTelegramText, sendTelegramPhoto, {
+      deliveryFilter: 'sent',
+    }).catch(() => {});
+    return true;
+  }
+  return false;
+}
+
 export function startPostMarketScheduler(
   getAlertsPool: () => TriggeredAlert[],
   getConfig: () => { postMarketReport: boolean; postMarketReportTime?: string; telegramEnabled: boolean },
@@ -1633,25 +1777,7 @@ export function startPostMarketScheduler(
   postMarketSchedulerStarted = true;
 
   setInterval(() => {
-    const ist = getIstParts();
-    if (ist.dayOfWeek === 0 || ist.dayOfWeek === 6) return;
-    const cfg = getConfig();
-    if (!cfg.postMarketReport || !cfg.telegramEnabled) return;
-
-    const rawTime = String(cfg.postMarketReportTime || '16:00').trim();
-    const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(rawTime);
-    const targetMins = m ? Number(m[1]) * 60 + Number(m[2]) : 16 * 60;
-    const targetLabel = m ? `${m[1]}:${m[2]}` : '16:00';
-    const runKey = `${ist.dateStr}@${targetLabel}`;
-    const mins = ist.hour * 60 + ist.minute;
-
-    // Automatically run & send Summary + Individual Stock PNGs within 15-min window from scheduled IST time
-    if (mins >= targetMins && mins <= targetMins + 14 && lastReportDateIst !== runKey) {
-      lastReportDateIst = runKey;
-      sendPostMarketTelegramReport(getAlertsPool(), sendTelegramText, sendTelegramPhoto, {
-        deliveryFilter: 'sent',
-      }).catch(() => {});
-    }
+    runDuePostMarketSchedule(getAlertsPool, getConfig(), sendTelegramText, sendTelegramPhoto).catch(() => {});
   }, 30_000);
 }
 
@@ -1697,7 +1823,7 @@ export async function trackOpenAlertsAndNotify(
   let notifiedCount = 0;
 
   try {
-    loadJournalOnce();
+    await hydrateJournalFromDb();
     const todayIst = getIstParts().dateStr;
     const candidatesMap = new Map<string, TriggeredAlert>();
     for (const a of alertsPool) {
@@ -1758,6 +1884,30 @@ export async function trackOpenAlertsAndNotify(
   }
 }
 
+export async function runDueOutcomeTracker(
+  alertsPool: TriggeredAlert[],
+  cfg: { telegramEnabled: boolean },
+  enqueueTelegram: (html: string) => void
+): Promise<{ checkedCount: number; notifiedCount: number }> {
+  const ist = getIstParts();
+  if (ist.dayOfWeek === 0 || ist.dayOfWeek === 6) return { checkedCount: 0, notifiedCount: 0 };
+  const mins = ist.hour * 60 + ist.minute;
+  const inMarketWindow = mins >= 9 * 60 && mins <= 15 * 60 + 35;
+  const needsEodFinalize = mins > 15 * 60 + 35 && mins <= 16 * 60 && lastEodFinalizeDateIst !== ist.dateStr;
+
+  if (!inMarketWindow && !needsEodFinalize) return { checkedCount: 0, notifiedCount: 0 };
+  if (needsEodFinalize) {
+    lastEodFinalizeDateIst = ist.dateStr;
+    trackDbWrite(
+      dbSetAppState('postmarket_schedule', { lastReportDateIst, lastEodFinalizeDateIst })
+    );
+  }
+
+  return trackOpenAlertsAndNotify(alertsPool, enqueueTelegram, {
+    notifyTelegram: cfg.telegramEnabled,
+  });
+}
+
 export function startOutcomeTrackerScheduler(
   getAlertsPool: () => TriggeredAlert[],
   getConfig: () => { telegramEnabled: boolean },
@@ -1767,20 +1917,6 @@ export function startOutcomeTrackerScheduler(
   outcomeTrackerStarted = true;
 
   setInterval(() => {
-    const ist = getIstParts();
-    if (ist.dayOfWeek === 0 || ist.dayOfWeek === 6) return;
-    const mins = ist.hour * 60 + ist.minute;
-    const inMarketWindow = mins >= 9 * 60 && mins <= 15 * 60 + 35;
-    const needsEodFinalize = mins > 15 * 60 + 35 && mins <= 16 * 60 && lastEodFinalizeDateIst !== ist.dateStr;
-
-    if (!inMarketWindow && !needsEodFinalize) return;
-    if (needsEodFinalize) {
-      lastEodFinalizeDateIst = ist.dateStr;
-    }
-
-    const cfg = getConfig();
-    trackOpenAlertsAndNotify(getAlertsPool(), enqueueTelegram, {
-      notifyTelegram: cfg.telegramEnabled,
-    }).catch(() => {});
+    runDueOutcomeTracker(getAlertsPool(), getConfig(), enqueueTelegram).catch(() => {});
   }, 60_000);
 }

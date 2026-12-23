@@ -15,9 +15,13 @@ import { FALLBACK_FNO_LOTS, getOptionBuySellSignals } from './optionSignals.ts';
 import { getOrbBreakoutScan } from './orb.ts';
 import {
   clearAlertJournal,
+  flushPendingJournalDbWrites,
   getJournalAlerts,
+  hydrateJournalFromDb,
   recordAlertInJournal,
   renderPostMarketPreviewPng,
+  runDueOutcomeTracker,
+  runDuePostMarketSchedule,
   runPostMarketAnalysis,
   sendPostMarketTelegramReport,
   startOutcomeTrackerScheduler,
@@ -25,7 +29,15 @@ import {
   updateJournalTelegramSent,
 } from './postMarket.ts';
 import {
+  dbDeleteCustomRule,
+  dbGetAppState,
+  dbLoadCustomRules,
+  dbSetAppState,
+  dbUpsertCustomRule,
+} from '../src/db/journal.ts';
+import {
   getMorningStatus,
+  runDueMorningSchedules,
   runTokenCheckAndNotify,
   sendOpeningBellBrief,
   startMorningScheduler,
@@ -34,6 +46,7 @@ import { buildPreMarketTelegramHtml, getPreMarketBattlePlan } from './premarket.
 import {
   buildTomorrowOutlookTelegramHtml,
   getTomorrowOutlook,
+  runDueTomorrowOutlookSchedule,
   startTomorrowOutlookScheduler,
 } from './tomorrowOutlook.ts';
 import {
@@ -85,6 +98,58 @@ const rules: CustomAlertRule[] = [];
 const alerts: TriggeredAlert[] = getJournalAlerts().slice(0, MAX_ALERTS);
 const cooldowns = new Map<string, number>();
 
+let alertsHydratedFromDb = false;
+let alertsHydratePromise: Promise<void> | null = null;
+
+export async function ensureAlertsHydrated(): Promise<void> {
+  if (alertsHydratedFromDb) return;
+  if (alertsHydratePromise) return alertsHydratePromise;
+  alertsHydratePromise = (async () => {
+    try {
+      await hydrateJournalFromDb();
+      const fromJournal = getJournalAlerts();
+      if (fromJournal.length > 0) {
+        const merged = new Map<string, TriggeredAlert>();
+        for (const a of fromJournal) merged.set(a.id, a);
+        for (const a of alerts) {
+          const existing = merged.get(a.id);
+          if (!existing) merged.set(a.id, a);
+          else if (a.telegramSent && !existing.telegramSent) existing.telegramSent = true;
+        }
+        const sorted = [...merged.values()]
+          .sort((a, b) => Date.parse(b.time) - Date.parse(a.time))
+          .slice(0, MAX_ALERTS);
+        alerts.length = 0;
+        alerts.push(...sorted);
+      }
+
+      const dbRules = await dbLoadCustomRules();
+      if (dbRules.length > 0) {
+        const rMap = new Map<string, CustomAlertRule>();
+        for (const r of dbRules) rMap.set(r.id, r);
+        for (const r of rules) if (!rMap.has(r.id)) rMap.set(r.id, r);
+        const sortedRules = [...rMap.values()]
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+          .slice(0, 50);
+        rules.length = 0;
+        rules.push(...sortedRules);
+      }
+
+      const savedCfg = await dbGetAppState<Partial<AlertScannerConfig>>('alert_config');
+      if (savedCfg && typeof savedCfg === 'object') {
+        Object.assign(config, savedCfg);
+      }
+
+      alertsHydratedFromDb = true;
+    } catch (err) {
+      console.error('Could not hydrate alerts/rules from Cloud SQL:', err);
+    } finally {
+      alertsHydratePromise = null;
+    }
+  })();
+  return alertsHydratePromise;
+}
+
 let lastScanAt: string | null = null;
 let lastTelegramSentAt: string | null = null;
 let lastTelegramError: string | null = null;
@@ -133,6 +198,16 @@ export function enqueueTelegramAlertMessage(
 ) {
   telegramQueue.push({ html, onDone });
   drainTelegramQueue().catch(() => {});
+}
+
+export async function flushTelegramQueue(timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while ((telegramQueue.length > 0 || telegramQueueDraining) && Date.now() < deadline) {
+    if (!telegramQueueDraining && telegramQueue.length > 0) {
+      drainTelegramQueue().catch(() => {});
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
 }
 
 export function getPrimaryEnvChatIds(): string[] {
@@ -621,6 +696,7 @@ async function resolveSession0930Anchor(sym: string, sessionDateIst: string): Pr
 }
 
 export async function runAlertScan(options?: { manual?: boolean }): Promise<{ newAlerts: TriggeredAlert[] }> {
+  await ensureAlertsHydrated();
   if (scanInProgress) return { newAlerts: [] };
   scanInProgress = true;
   const newAlerts: TriggeredAlert[] = [];
@@ -703,6 +779,7 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
       if (hit) {
         rule.active = false;
         rule.triggeredAt = new Date().toISOString();
+        dbUpsertCustomRule(rule).catch((err) => console.error('Rule trigger save failed:', err));
         const created = await emitAlert(
           `custom:${rule.id}`,
           {
@@ -1209,8 +1286,124 @@ export function startAlertScanner() {
     (html) => enqueueTelegramAlertMessage(html)
   );
 
+  // Run one immediate scan shortly after boot if the market is currently open
+  setTimeout(() => {
+    const status = getMarketStatus();
+    if (status === 'open' || status === 'pre-open') {
+      runAlertScan().catch(() => {});
+    }
+  }, 3000).unref();
+
   if (getTelegramCreds().token && !lastTelegramBotUsername) {
     probeTelegramBot().catch(() => {});
+  }
+}
+
+let cronTickInFlight = false;
+
+export async function runBackgroundCronTick(): Promise<{
+  ok: boolean;
+  skipped?: boolean;
+  marketStatus: 'open' | 'pre-open' | 'closed';
+  scanned: boolean;
+  newAlerts: number;
+  trackedOpen: number;
+  notifiedHits: number;
+  schedulesTriggered: string[];
+  alertsCount: number;
+  sentAlertsCount: number;
+  timestamp: string;
+}> {
+  const marketStatus = getMarketStatus();
+  if (cronTickInFlight) {
+    return {
+      ok: true,
+      skipped: true,
+      marketStatus,
+      scanned: false,
+      newAlerts: 0,
+      trackedOpen: 0,
+      notifiedHits: 0,
+      schedulesTriggered: [],
+      alertsCount: alerts.length,
+      sentAlertsCount: alerts.filter((a) => a.telegramSent).length,
+      timestamp: new Date().toISOString(),
+    };
+  }
+  cronTickInFlight = true;
+  try {
+    await ensureAlertsHydrated();
+    const schedulesTriggered: string[] = [];
+
+    const morningFired = await runDueMorningSchedules(
+      {
+        preMarketBattlePlan: config.preMarketBattlePlan,
+        preMarketBattlePlanTime: config.preMarketBattlePlanTime,
+        morningTokenCheck: config.morningTokenCheck,
+        morningTokenCheckTime: config.morningTokenCheckTime,
+        morningBrief: config.morningBrief,
+        morningBriefTime: config.morningBriefTime,
+        telegramEnabled: config.telegramEnabled,
+      },
+      sendTelegramText,
+      triggerPreMarketBattlePlanTelegram
+    ).catch(() => [] as string[]);
+    schedulesTriggered.push(...morningFired);
+
+    let scanned = false;
+    let newAlerts = 0;
+    if (marketStatus === 'open' || marketStatus === 'pre-open') {
+      scanned = true;
+      const scanRes = await runAlertScan().catch(() => ({ newAlerts: [] as TriggeredAlert[] }));
+      newAlerts = scanRes.newAlerts.length;
+    }
+
+    const trackRes = await runDueOutcomeTracker(
+      alerts,
+      { telegramEnabled: config.telegramEnabled },
+      (html) => enqueueTelegramAlertMessage(html)
+    ).catch(() => ({ checkedCount: 0, notifiedCount: 0 }));
+
+    const pmFired = await runDuePostMarketSchedule(
+      () => alerts,
+      {
+        postMarketReport: config.postMarketReport,
+        postMarketReportTime: config.postMarketReportTime,
+        telegramEnabled: config.telegramEnabled,
+      },
+      sendTelegramText,
+      sendTelegramPhoto
+    ).catch(() => false);
+    if (pmFired) schedulesTriggered.push('postMarketReport');
+
+    const outlookFired = await runDueTomorrowOutlookSchedule(
+      {
+        tomorrowOutlook: config.tomorrowOutlook,
+        tomorrowOutlookTime: config.tomorrowOutlookTime,
+        telegramEnabled: config.telegramEnabled,
+      },
+      triggerTomorrowOutlookTelegram
+    ).catch(() => false);
+    if (outlookFired) schedulesTriggered.push('tomorrowOutlook');
+
+    // Wait for individual Telegram alert messages and DB writes before Cloud Run suspends CPU
+    await flushTelegramQueue(20_000);
+    await flushPendingJournalDbWrites(10_000);
+
+    return {
+      ok: true,
+      marketStatus,
+      scanned,
+      newAlerts,
+      trackedOpen: trackRes.checkedCount,
+      notifiedHits: trackRes.notifiedCount,
+      schedulesTriggered,
+      alertsCount: alerts.length,
+      sentAlertsCount: alerts.filter((a) => a.telegramSent).length,
+      timestamp: new Date().toISOString(),
+    };
+  } finally {
+    cronTickInFlight = false;
   }
 }
 
@@ -1261,6 +1454,7 @@ export function addCustomAlertRule(input: {
   };
   rules.unshift(rule);
   if (rules.length > 50) rules.pop();
+  dbUpsertCustomRule(rule).catch((err) => console.error('Rule save failed:', err));
   return rule;
 }
 
@@ -1268,6 +1462,7 @@ export function deleteCustomAlertRule(id: string): boolean {
   const idx = rules.findIndex((r) => r.id === id);
   if (idx === -1) return false;
   rules.splice(idx, 1);
+  dbDeleteCustomRule(id).catch((err) => console.error('Rule delete failed:', err));
   return true;
 }
 
@@ -1302,6 +1497,9 @@ export function updateAlertConfig(patch: Partial<AlertScannerConfig>): AlertScan
     config.thresholdPct = Math.max(0.5, Math.min(10, Math.round(patch.thresholdPct * 10) / 10));
   }
   savePersistedAlertConfig(config);
+  dbSetAppState('alert_config', { ...config } as unknown as Record<string, unknown>).catch((err) =>
+    console.error('Alert config save failed:', err)
+  );
   return { ...config };
 }
 

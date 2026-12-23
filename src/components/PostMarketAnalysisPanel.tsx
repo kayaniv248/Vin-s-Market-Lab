@@ -18,6 +18,8 @@ import { fmtAgo, fmtInr } from '../utils/format';
 
 interface PostMarketAnalysisPanelProps {
   onSelectSymbol: (sym: string, tf?: string) => void;
+  totalAlertsCount?: number;
+  sentAlertsCount?: number;
 }
 
 function fmtSignedInr(n: number): string {
@@ -54,7 +56,11 @@ interface ComputedStockAvg {
   netPnl: number;
 }
 
-export function PostMarketAnalysisPanel({ onSelectSymbol }: PostMarketAnalysisPanelProps) {
+export function PostMarketAnalysisPanel({
+  onSelectSymbol,
+  totalAlertsCount = 0,
+  sentAlertsCount = 0,
+}: PostMarketAnalysisPanelProps) {
   const [scope, setScope] = useState<'today' | 'all'>('today');
   const [deliveryFilter, setDeliveryFilter] = useState<'sent' | 'all'>('sent');
   const [instFilter, setInstFilter] = useState<'ALL' | 'EQUITY' | 'INDEX_OPT' | 'STOCK_OPT'>('ALL');
@@ -93,7 +99,7 @@ export function PostMarketAnalysisPanel({ onSelectSymbol }: PostMarketAnalysisPa
 
   useEffect(() => {
     loadAnalysis(scope, deliveryFilter, false);
-  }, [scope, deliveryFilter, loadAnalysis]);
+  }, [scope, deliveryFilter, totalAlertsCount, sentAlertsCount, loadAnalysis]);
 
   useEffect(() => {
     if (!showImagePreview || !data?.summary?.totalAlerts) {
@@ -480,6 +486,15 @@ export function PostMarketAnalysisPanel({ onSelectSymbol }: PostMarketAnalysisPa
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-4 text-xs font-semibold text-[#141a26] hover:border-[#141a26]"
               >
                 Show All Logged ({data.excludedUnsentCount})
+              </button>
+            )}
+            {scope === 'today' && totalAlertsCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setScope('all')}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-4 text-xs font-semibold text-[#141a26] hover:border-[#141a26]"
+              >
+                Show All Days ({totalAlertsCount})
               </button>
             )}
             <button

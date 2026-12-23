@@ -102,6 +102,8 @@ export function AlertsView({
     }
   };
 
+  const totalAlertsCount = alertsState?.alerts?.length || 0;
+  const sentAlertsCount = (alertsState?.alerts || []).filter((a) => a.telegramSent).length;
   const todayIst = getTodayIstDate();
   const visibleAlerts = (alertsState?.alerts || []).filter((a) => {
     if (dayFilter === 'today') {
@@ -164,7 +166,11 @@ export function AlertsView({
       </div>
 
       {viewMode === 'postmarket' ? (
-        <PostMarketAnalysisPanel onSelectSymbol={onSelectSymbol} />
+        <PostMarketAnalysisPanel
+          onSelectSymbol={onSelectSymbol}
+          totalAlertsCount={totalAlertsCount}
+          sentAlertsCount={sentAlertsCount}
+        />
       ) : (
         <>
       {/* Custom Price Alert Builder & Active Rules */}
@@ -355,8 +361,22 @@ export function AlertsView({
             </p>
             <p className="mt-1 max-w-md text-xs text-[#6b7385]">
               During market hours, signals are scanned automatically every 10 seconds and saved here for the day — no manual rescanning needed.
-              {dayFilter === 'today' ? ' Switch to All Days to review earlier sessions.' : ''}
+              {dayFilter === 'today' && totalAlertsCount > 0 ? (
+                <>
+                  {' '}
+                  <strong>{totalAlertsCount}</strong> saved alert{totalAlertsCount === 1 ? ' is' : 's are'} available from earlier sessions.
+                </>
+              ) : null}
             </p>
+            {dayFilter === 'today' && totalAlertsCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setDayFilter('all')}
+                className="mt-3 inline-flex min-h-[36px] items-center rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#141a26] hover:border-[#141a26]"
+              >
+                Show All Days ({totalAlertsCount})
+              </button>
+            )}
           </div>
         ) : (
           <div className="mt-2 divide-y divide-[#f1f3f7]">
