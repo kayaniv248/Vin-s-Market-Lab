@@ -6,7 +6,11 @@ import type {
   AlertSide,
   AlertsStateResponse,
   CustomAlertRule,
+  TelegramDeliveryType,
   TelegramDiscoveredChat,
+  TelegramLogCategory,
+  TelegramLogEntry,
+  TelegramLogMeta,
   TriggeredAlert,
 } from '../src/types/market.ts';
 import { fetchCandles, getMarketStatus, getSmartMoneySnapshot, getSwingLabSummary } from './dataService.ts';
@@ -35,6 +39,7 @@ import {
   dbSetAppState,
   dbUpsertCustomRule,
 } from '../src/db/journal.ts';
+import { dbInsertTelegramLog } from '../src/db/reports.ts';
 import {
   getMorningStatus,
   runDueMorningSchedules,
@@ -159,11 +164,121 @@ let scanInProgress = false;
 
 interface QueuedTelegramItem {
   html: string;
+  logMeta?: TelegramLogMeta;
   onDone?: (result: { ok: boolean; error?: string }) => void;
 }
 const telegramQueue: QueuedTelegramItem[] = [];
 let telegramQueueDraining = false;
 const TELEGRAM_QUEUE_SPACING_MS = 500;
+const pendingTelegramLogWrites = new Set<Promise<unknown>>();
+
+function stripHtmlForPreview(raw: string): string {
+  return String(raw || '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<\/(p|div|li|tr)>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 320);
+}
+
+function inferTelegramLogMeta(htmlOrCaption: string, fallback?: TelegramLogMeta): TelegramLogMeta {
+  if (fallback) return fallback;
+  const plain = stripHtmlForPreview(htmlOrCaption).toLowerCase();
+  if (plain.includes('one-time login code') || plain.includes('your otp:')) {
+    return {
+      category: 'OTP_AUTH',
+      title: 'One-Time Login OTP',
+      redactPreview: '[One-time verification code redacted]',
+    };
+  }
+  if (plain.includes('post-market 1-lot')) {
+    return { category: 'POST_MARKET_REPORT', title: 'Post-Market 1-Lot Report' };
+  }
+  if (plain.includes('9:00 am') || plain.includes('token issue') || plain.includes('check ok')) {
+    return { category: 'MORNING_TOKEN_CHECK', title: 'Morning Broker Token Check' };
+  }
+  if (plain.includes('opening bell') || plain.includes('top gap-ups')) {
+    return { category: 'OPENING_BELL_BRIEF', title: 'Opening Bell Brief' };
+  }
+  if (plain.includes('pre-market battle plan')) {
+    return { category: 'PRE_MARKET_BATTLE_PLAN', title: 'Pre-Market Battle Plan' };
+  }
+  if (plain.includes('tomorrow') && (plain.includes('outlook') || plain.includes('verdict'))) {
+    return { category: 'TOMORROW_OUTLOOK', title: 'Tomorrow Market Outlook' };
+  }
+  if (plain.includes('target 2 hit') || plain.includes('target 1 hit') || plain.includes('stop-loss hit') || plain.includes('t2 hit') || plain.includes('t1 hit') || plain.includes('sl hit')) {
+    return { category: 'EXIT_SL_T1_T2', title: 'SL / Target Hit Update' };
+  }
+  if (plain.includes('telegram connected')) {
+    return { category: 'TEST_MESSAGE', title: 'Telegram Connection Test' };
+  }
+  if (plain.includes('buy ') || plain.includes('sell ')) {
+    return { category: 'TRADE_ALERT', title: 'Trade Alert' };
+  }
+  return { category: 'OTHER', title: 'Telegram Message' };
+}
+
+function summarizeRecipientMask(targets: string[]): string {
+  if (targets.length === 0) return 'none';
+  if (targets.length === 1) return maskTelegramChatId(targets[0]);
+  return `${targets.length} recipients`;
+}
+
+function trackTelegramLogWrite(entry: TelegramLogEntry) {
+  const safe = dbInsertTelegramLog(entry).catch((err) => {
+    console.error('Telegram audit log write failed:', err);
+  });
+  pendingTelegramLogWrites.add(safe);
+  safe.finally(() => {
+    pendingTelegramLogWrites.delete(safe);
+  });
+}
+
+function recordTelegramAudit(params: {
+  deliveryType: TelegramDeliveryType;
+  htmlOrCaption: string;
+  targets: string[];
+  ok: boolean;
+  deliveredCount: number;
+  totalTargets: number;
+  errorMessage?: string;
+  logMeta?: TelegramLogMeta;
+}) {
+  const nowIso = new Date().toISOString();
+  const sessionDate = toIstDateStrAlerts(nowIso);
+  const meta = inferTelegramLogMeta(params.htmlOrCaption, params.logMeta);
+  const preview = meta.redactPreview
+    ? meta.redactPreview
+    : stripHtmlForPreview(params.htmlOrCaption) || `[${params.deliveryType}]`;
+  const titleLine = stripHtmlForPreview(params.htmlOrCaption.split('\n')[0] || '');
+  const title = (meta.title || titleLine || meta.category).slice(0, 140);
+
+  trackTelegramLogWrite({
+    id: `tgl-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+    sentAt: nowIso,
+    sessionDate,
+    monthKey: sessionDate.slice(0, 7),
+    yearKey: sessionDate.slice(0, 4),
+    category: meta.category,
+    deliveryType: params.deliveryType,
+    symbol: meta.symbol ?? null,
+    contractLabel: meta.contractLabel ?? null,
+    title,
+    messagePreview: preview,
+    recipientMask: summarizeRecipientMask(params.targets),
+    ok: params.ok,
+    deliveredCount: params.deliveredCount,
+    totalTargets: params.totalTargets,
+    errorMessage: params.errorMessage ? String(params.errorMessage).slice(0, 300) : null,
+    relatedAlertId: meta.relatedAlertId ?? null,
+  });
+}
 
 function toIstDateStrAlerts(iso: string): string {
   const ts = Date.parse(iso);
@@ -178,7 +293,7 @@ async function drainTelegramQueue() {
     while (telegramQueue.length > 0) {
       const next = telegramQueue.shift()!;
       try {
-        const res = await sendTelegramText(next.html);
+        const res = await sendTelegramText(next.html, { logMeta: next.logMeta });
         next.onDone?.(res);
       } catch (err: any) {
         next.onDone?.({ ok: false, error: err?.message || 'Telegram queue send failed' });
@@ -194,9 +309,10 @@ async function drainTelegramQueue() {
 
 export function enqueueTelegramAlertMessage(
   html: string,
-  onDone?: (result: { ok: boolean; error?: string }) => void
+  onDone?: (result: { ok: boolean; error?: string }) => void,
+  logMeta?: TelegramLogMeta
 ) {
-  telegramQueue.push({ html, onDone });
+  telegramQueue.push({ html, onDone, logMeta });
   drainTelegramQueue().catch(() => {});
 }
 
@@ -291,6 +407,20 @@ export async function sendTelegramOtpToPrimary(
   ].join('\n');
 
   const res = await deliverSingleTelegramMessage(token, primaryChatId, html);
+  recordTelegramAudit({
+    deliveryType: 'text',
+    htmlOrCaption: html,
+    targets: [primaryChatId],
+    ok: res.ok,
+    deliveredCount: res.ok ? 1 : 0,
+    totalTargets: 1,
+    errorMessage: res.error,
+    logMeta: {
+      category: 'OTP_AUTH',
+      title: 'One-Time Login OTP',
+      redactPreview: `[One-time verification code redacted · valid ${expiresInMinutes} min]`,
+    },
+  });
   if (!res.ok) {
     return { ok: false, maskedChatId, error: res.error || 'Could not deliver OTP to your primary Telegram chat.' };
   }
@@ -423,18 +553,41 @@ async function deliverSingleTelegramMessage(
 
 export async function sendTelegramText(
   htmlText: string,
-  options?: { targetChatId?: string }
+  options?: { targetChatId?: string; logMeta?: TelegramLogMeta }
 ): Promise<{ ok: boolean; error?: string; deliveredCount?: number; totalTargets?: number }> {
   const { token, targetChatIds } = getTelegramCreds();
-  if (!token) {
-    return { ok: false, error: 'Add TELEGRAM_BOT_TOKEN in AI Studio Settings → Secrets first.' };
-  }
   const explicit = options?.targetChatId ? String(options.targetChatId).trim() : '';
   const targets = explicit ? [explicit] : targetChatIds;
+
+  if (!token) {
+    const errMsg = 'Add TELEGRAM_BOT_TOKEN in AI Studio Settings → Secrets first.';
+    recordTelegramAudit({
+      deliveryType: 'text',
+      htmlOrCaption: htmlText,
+      targets,
+      ok: false,
+      deliveredCount: 0,
+      totalTargets: targets.length,
+      errorMessage: errMsg,
+      logMeta: options?.logMeta,
+    });
+    return { ok: false, error: errMsg };
+  }
   if (targets.length === 0) {
+    const errMsg = 'Add at least one recipient Chat ID (via TELEGRAM_CHAT_ID Secret or the Multi-User Recipients list).';
+    recordTelegramAudit({
+      deliveryType: 'text',
+      htmlOrCaption: htmlText,
+      targets: [],
+      ok: false,
+      deliveredCount: 0,
+      totalTargets: 0,
+      errorMessage: errMsg,
+      logMeta: options?.logMeta,
+    });
     return {
       ok: false,
-      error: 'Add at least one recipient Chat ID (via TELEGRAM_CHAT_ID Secret or the Multi-User Recipients list).',
+      error: errMsg,
       deliveredCount: 0,
       totalTargets: 0,
     };
@@ -460,6 +613,16 @@ export async function sendTelegramText(
   if (deliveredCount > 0) {
     lastTelegramSentAt = new Date().toISOString();
     lastTelegramError = null;
+    recordTelegramAudit({
+      deliveryType: 'text',
+      htmlOrCaption: htmlText,
+      targets,
+      ok: true,
+      deliveredCount,
+      totalTargets: targets.length,
+      errorMessage: deliveredCount < targets.length ? firstError : undefined,
+      logMeta: options?.logMeta,
+    });
     return {
       ok: true,
       deliveredCount,
@@ -468,6 +631,16 @@ export async function sendTelegramText(
   }
 
   lastTelegramError = firstError || 'Telegram delivery failed';
+  recordTelegramAudit({
+    deliveryType: 'text',
+    htmlOrCaption: htmlText,
+    targets,
+    ok: false,
+    deliveredCount: 0,
+    totalTargets: targets.length,
+    errorMessage: lastTelegramError,
+    logMeta: options?.logMeta,
+  });
   return {
     ok: false,
     error: lastTelegramError,
@@ -479,9 +652,10 @@ export async function sendTelegramText(
 async function deliverSingleTelegramPhoto(
   token: string,
   chatId: string,
-  pngBuffer: Buffer,
+  imageBuffer: Buffer,
   captionHtml: string,
-  filename: string
+  filename: string,
+  mimeType = 'image/png'
 ): Promise<{ chatId: string; ok: boolean; error?: string }> {
   const safeCaption = captionHtml.slice(0, 1020);
   const maxAttempts = 4;
@@ -490,7 +664,7 @@ async function deliverSingleTelegramPhoto(
       const { res, json } = await paceChatSend(chatId, async () => {
         const form = new FormData();
         form.append('chat_id', chatId);
-        form.append('photo', new Blob([new Uint8Array(pngBuffer)], { type: 'image/png' }), filename);
+        form.append('photo', new Blob([new Uint8Array(imageBuffer)], { type: mimeType }), filename);
         if (safeCaption) {
           form.append('caption', safeCaption);
           form.append('parse_mode', 'HTML');
@@ -533,33 +707,65 @@ async function deliverSingleTelegramPhoto(
 }
 
 export async function sendTelegramPhoto(
-  pngBuffer: Buffer,
+  imageBuffer: Buffer,
   captionHtml = '',
-  options?: { filename?: string; targetChatId?: string }
+  options?: { filename?: string; mimeType?: string; targetChatId?: string; logMeta?: TelegramLogMeta }
 ): Promise<{ ok: boolean; error?: string; deliveredCount?: number; totalTargets?: number }> {
   const { token, targetChatIds } = getTelegramCreds();
-  if (!token) {
-    return { ok: false, error: 'Add TELEGRAM_BOT_TOKEN in AI Studio Settings → Secrets first.' };
-  }
   const explicit = options?.targetChatId ? String(options.targetChatId).trim() : '';
   const targets = explicit ? [explicit] : targetChatIds;
+  const filename = options?.filename || 'report.png';
+
+  if (!token) {
+    const errMsg = 'Add TELEGRAM_BOT_TOKEN in AI Studio Settings → Secrets first.';
+    recordTelegramAudit({
+      deliveryType: 'photo',
+      htmlOrCaption: captionHtml || filename,
+      targets,
+      ok: false,
+      deliveredCount: 0,
+      totalTargets: targets.length,
+      errorMessage: errMsg,
+      logMeta: options?.logMeta,
+    });
+    return { ok: false, error: errMsg };
+  }
   if (targets.length === 0) {
+    const errMsg = 'Add at least one recipient Chat ID (via TELEGRAM_CHAT_ID Secret or the Multi-User Recipients list).';
+    recordTelegramAudit({
+      deliveryType: 'photo',
+      htmlOrCaption: captionHtml || filename,
+      targets: [],
+      ok: false,
+      deliveredCount: 0,
+      totalTargets: 0,
+      errorMessage: errMsg,
+      logMeta: options?.logMeta,
+    });
     return {
       ok: false,
-      error: 'Add at least one recipient Chat ID (via TELEGRAM_CHAT_ID Secret or the Multi-User Recipients list).',
+      error: errMsg,
       deliveredCount: 0,
       totalTargets: 0,
     };
   }
 
-  const filename = options?.filename || 'report.png';
   let deliveredCount = 0;
   let firstError: string | undefined;
 
   for (let i = 0; i < targets.length; i += 5) {
     const batch = targets.slice(i, i + 5);
     const settled = await Promise.all(
-      batch.map((chatId) => deliverSingleTelegramPhoto(token, chatId, pngBuffer, captionHtml, filename))
+      batch.map((chatId) =>
+        deliverSingleTelegramPhoto(
+          token,
+          chatId,
+          imageBuffer,
+          captionHtml,
+          filename,
+          options?.mimeType || 'image/png'
+        )
+      )
     );
     for (const r of settled) {
       if (r.ok) {
@@ -573,10 +779,180 @@ export async function sendTelegramPhoto(
   if (deliveredCount > 0) {
     lastTelegramSentAt = new Date().toISOString();
     lastTelegramError = null;
+    recordTelegramAudit({
+      deliveryType: 'photo',
+      htmlOrCaption: captionHtml || filename,
+      targets,
+      ok: true,
+      deliveredCount,
+      totalTargets: targets.length,
+      errorMessage: deliveredCount < targets.length ? firstError : undefined,
+      logMeta: options?.logMeta,
+    });
     return { ok: true, deliveredCount, totalTargets: targets.length };
   }
 
   lastTelegramError = firstError || 'Telegram photo delivery failed';
+  recordTelegramAudit({
+    deliveryType: 'photo',
+    htmlOrCaption: captionHtml || filename,
+    targets,
+    ok: false,
+    deliveredCount: 0,
+    totalTargets: targets.length,
+    errorMessage: lastTelegramError,
+    logMeta: options?.logMeta,
+  });
+  return {
+    ok: false,
+    error: lastTelegramError,
+    deliveredCount: 0,
+    totalTargets: targets.length,
+  };
+}
+
+async function deliverSingleTelegramDocument(
+  token: string,
+  chatId: string,
+  docBuffer: Buffer,
+  captionHtml: string,
+  filename: string,
+  mimeType: string
+): Promise<{ chatId: string; ok: boolean; error?: string }> {
+  const safeCaption = captionHtml.slice(0, 1020);
+  const maxAttempts = 4;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const { res, json } = await paceChatSend(chatId, async () => {
+        const form = new FormData();
+        form.append('chat_id', chatId);
+        form.append('document', new Blob([new Uint8Array(docBuffer)], { type: mimeType }), filename);
+        if (safeCaption) {
+          form.append('caption', safeCaption);
+          form.append('parse_mode', 'HTML');
+        }
+        const response = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendDocument`, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(20000),
+        });
+        const body: any = await response.json().catch(() => ({}));
+        return { res: response, json: body };
+      });
+      if (res.status === 429 && attempt < maxAttempts - 1) {
+        const retrySec = Number(json?.parameters?.retry_after || 2);
+        await new Promise((r) =>
+          setTimeout(r, Math.min(35_000, Math.max(1000, retrySec * 1000 + 350)))
+        );
+        continue;
+      }
+      if (!res.ok || !json.ok) {
+        const raw = String(json?.description || `Telegram HTTP ${res.status}`);
+        const msg = formatTelegramError(raw, chatId);
+        recordRecipientDeliveryStatus(chatId, false, msg);
+        return { chatId, ok: false, error: msg };
+      }
+      recordRecipientDeliveryStatus(chatId, true);
+      return { chatId, ok: true };
+    } catch (err: any) {
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        continue;
+      }
+      const msg = err?.message || 'Telegram document upload failed';
+      recordRecipientDeliveryStatus(chatId, false, msg);
+      return { chatId, ok: false, error: msg };
+    }
+  }
+  return { chatId, ok: false, error: 'Telegram document upload failed after retries' };
+}
+
+export async function sendTelegramDocument(
+  docBuffer: Buffer,
+  captionHtml = '',
+  options?: { filename?: string; mimeType?: string; targetChatId?: string; logMeta?: TelegramLogMeta }
+): Promise<{ ok: boolean; error?: string; deliveredCount?: number; totalTargets?: number }> {
+  const { token, targetChatIds } = getTelegramCreds();
+  const explicit = options?.targetChatId ? String(options.targetChatId).trim() : '';
+  const targets = explicit ? [explicit] : targetChatIds;
+  const filename = options?.filename || 'report.pdf';
+  const mimeType = options?.mimeType || 'application/octet-stream';
+
+  if (!token) {
+    const errMsg = 'Add TELEGRAM_BOT_TOKEN in AI Studio Settings → Secrets first.';
+    recordTelegramAudit({
+      deliveryType: 'document',
+      htmlOrCaption: captionHtml || filename,
+      targets,
+      ok: false,
+      deliveredCount: 0,
+      totalTargets: targets.length,
+      errorMessage: errMsg,
+      logMeta: options?.logMeta,
+    });
+    return { ok: false, error: errMsg };
+  }
+  if (targets.length === 0) {
+    const errMsg = 'Add at least one recipient Chat ID (via TELEGRAM_CHAT_ID Secret or the Multi-User Recipients list).';
+    recordTelegramAudit({
+      deliveryType: 'document',
+      htmlOrCaption: captionHtml || filename,
+      targets: [],
+      ok: false,
+      deliveredCount: 0,
+      totalTargets: 0,
+      errorMessage: errMsg,
+      logMeta: options?.logMeta,
+    });
+    return { ok: false, error: errMsg, deliveredCount: 0, totalTargets: 0 };
+  }
+
+  let deliveredCount = 0;
+  let firstError: string | undefined;
+
+  for (let i = 0; i < targets.length; i += 5) {
+    const batch = targets.slice(i, i + 5);
+    const settled = await Promise.all(
+      batch.map((chatId) =>
+        deliverSingleTelegramDocument(token, chatId, docBuffer, captionHtml, filename, mimeType)
+      )
+    );
+    for (const r of settled) {
+      if (r.ok) {
+        deliveredCount++;
+      } else if (!firstError && r.error) {
+        firstError = r.error;
+      }
+    }
+  }
+
+  if (deliveredCount > 0) {
+    lastTelegramSentAt = new Date().toISOString();
+    lastTelegramError = null;
+    recordTelegramAudit({
+      deliveryType: 'document',
+      htmlOrCaption: captionHtml || filename,
+      targets,
+      ok: true,
+      deliveredCount,
+      totalTargets: targets.length,
+      errorMessage: deliveredCount < targets.length ? firstError : undefined,
+      logMeta: options?.logMeta,
+    });
+    return { ok: true, deliveredCount, totalTargets: targets.length };
+  }
+
+  lastTelegramError = firstError || 'Telegram document delivery failed';
+  recordTelegramAudit({
+    deliveryType: 'document',
+    htmlOrCaption: captionHtml || filename,
+    targets,
+    ok: false,
+    deliveredCount: 0,
+    totalTargets: targets.length,
+    errorMessage: lastTelegramError,
+    logMeta: options?.logMeta,
+  });
   return {
     ok: false,
     error: lastTelegramError,
@@ -664,12 +1040,28 @@ async function emitAlert(
       .filter(Boolean)
       .join('\n');
 
-    enqueueTelegramAlertMessage(msg, (sent) => {
-      if (sent.ok) {
-        item.telegramSent = true;
-        updateJournalTelegramSent([item.id], true);
+    const logCat: TelegramLogCategory = payload.isExitAlert
+      ? 'EXIT_SL_T1_T2'
+      : payload.category === 'CUSTOM'
+        ? 'CUSTOM_ALERT'
+        : 'TRADE_ALERT';
+
+    enqueueTelegramAlertMessage(
+      msg,
+      (sent) => {
+        if (sent.ok) {
+          item.telegramSent = true;
+          updateJournalTelegramSent([item.id], true);
+        }
+      },
+      {
+        category: logCat,
+        symbol: payload.sym,
+        contractLabel: displayLabel,
+        title: `${payload.side} ${displayLabel} · ${payload.title}`.slice(0, 140),
+        relatedAlertId: item.id,
       }
-    });
+    );
   }
 
   return item;
@@ -1386,9 +1778,15 @@ export async function runBackgroundCronTick(): Promise<{
     ).catch(() => false);
     if (outlookFired) schedulesTriggered.push('tomorrowOutlook');
 
-    // Wait for individual Telegram alert messages and DB writes before Cloud Run suspends CPU
+    // Wait for individual Telegram alert messages, audit logs, and DB writes before Cloud Run suspends CPU
     await flushTelegramQueue(20_000);
     await flushPendingJournalDbWrites(10_000);
+    if (pendingTelegramLogWrites.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...pendingTelegramLogWrites]),
+        new Promise((r) => setTimeout(r, 5_000)),
+      ]);
+    }
 
     return {
       ok: true,
@@ -1678,7 +2076,10 @@ export async function sendTestTelegramAlert(targetChatId?: string): Promise<{
     `Your Telegram Bot${probe.botUsername ? ` (${escapeHtml(probe.botUsername)})` : ''} is live and ready to deliver real-time <b>BUY</b>, <b>SELL</b> &amp; <b>Option CE/PE</b> alerts.`,
     `Active Broker: <b>${escapeHtml(brokerName)}</b> · Surge Threshold: ±${config.thresholdPct}% · ${istTimeLabel(now)}`,
   ].join('\n');
-  const sent = await sendTelegramText(msg, targetChatId ? { targetChatId } : undefined);
+  const sent = await sendTelegramText(msg, {
+    ...(targetChatId ? { targetChatId } : {}),
+    logMeta: { category: 'TEST_MESSAGE', title: 'Telegram Connection Test' },
+  });
   return {
     ok: sent.ok,
     botUsername: probe.botUsername,
@@ -1786,13 +2187,17 @@ export async function triggerOpeningBellBrief() {
 export async function triggerPreMarketBattlePlanTelegram() {
   const plan = await getPreMarketBattlePlan(true);
   const html = buildPreMarketTelegramHtml(plan);
-  return sendTelegramText(html);
+  return sendTelegramText(html, {
+    logMeta: { category: 'PRE_MARKET_BATTLE_PLAN', title: 'Pre-Market Battle Plan' },
+  });
 }
 
 export async function triggerTomorrowOutlookTelegram() {
   const outlook = await getTomorrowOutlook(true);
   const html = buildTomorrowOutlookTelegramHtml(outlook);
-  return sendTelegramText(html);
+  return sendTelegramText(html, {
+    logMeta: { category: 'TOMORROW_OUTLOOK', title: 'Tomorrow Market Outlook' },
+  });
 }
 
 export function getKnownSymbolList(): string[] {

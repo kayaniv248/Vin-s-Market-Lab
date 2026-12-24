@@ -90,6 +90,7 @@ export async function dbSaveAlertOutcome(
     await db
       .update(alertJournal)
       .set({
+        telegramSent: Boolean(updatedAlert.telegramSent),
         finalized: Boolean(outcome.finalized),
         alertJson: updatedAlert,
         updatedAt: new Date(),

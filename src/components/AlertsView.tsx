@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { BellRing, ClipboardCheck, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { BellRing, ClipboardCheck, FileBarChart2, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { AlertCondition, AlertSide, AlertsStateResponse, SmartMoneySnapshot } from '../types/market';
 import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtInr, fmtPct, moveTone } from '../utils/format';
 import { playAlertChime } from '../utils/sound';
 import { PostMarketAnalysisPanel } from './PostMarketAnalysisPanel';
+import { ReportsPanel } from './ReportsPanel';
 
 interface AlertsViewProps {
   alertsState: AlertsStateResponse | null;
@@ -31,7 +32,7 @@ export function AlertsView({
   onStateChange,
   onSelectSymbol,
 }: AlertsViewProps) {
-  const [viewMode, setViewMode] = useState<'live' | 'postmarket'>('live');
+  const [viewMode, setViewMode] = useState<'live' | 'postmarket' | 'reports'>('live');
   const [dayFilter, setDayFilter] = useState<'today' | 'all'>('today');
   const [filterSide, setFilterSide] = useState<'ALL' | 'BUY' | 'SELL' | 'OPTIONS'>('ALL');
   const [symInput, setSymInput] = useState('');
@@ -152,6 +153,16 @@ export function AlertsView({
               <ClipboardCheck className="h-3.5 w-3.5" />
               Post-Market 1-Lot
             </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('reports')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'reports' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
+              }`}
+            >
+              <FileBarChart2 className="h-3.5 w-3.5" />
+              Reports
+            </button>
           </div>
 
           <button
@@ -171,6 +182,8 @@ export function AlertsView({
           totalAlertsCount={totalAlertsCount}
           sentAlertsCount={sentAlertsCount}
         />
+      ) : viewMode === 'reports' ? (
+        <ReportsPanel onSelectSymbol={onSelectSymbol} />
       ) : (
         <>
       {/* Custom Price Alert Builder & Active Rules */}

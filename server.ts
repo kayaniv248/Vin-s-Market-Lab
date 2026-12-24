@@ -60,6 +60,17 @@ import {
 } from './server/alerts.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import { getOrCreateUser } from './src/db/users.ts';
+import {
+  buildTelegramLogsCsv,
+  buildTelegramLogsJpg,
+  buildTelegramLogsPdf,
+  buildTradesCsv,
+  buildTradesJpg,
+  buildTradesPdf,
+  dispatchReportToTelegram,
+  getReportSummary,
+  getTelegramLogsReport,
+} from './server/reports.ts';
 import { verifyUpstoxTokenHealth } from './server/morningBrief.ts';
 import { getOptionChain, searchOptionUnderlyings } from './server/options.ts';
 import { getOptionBuySellSignals } from './server/optionSignals.ts';
@@ -942,6 +953,177 @@ async function startServer() {
       res.status(result.ok ? 200 : 400).json(result);
     } catch (err: any) {
       res.status(502).json({ error: err?.message || 'Failed to send Post-Market report' });
+    }
+  });
+
+  // ==========================================
+  // Dedicated Reports (Daily / Monthly / Yearly / Telegram Logs)
+  // ==========================================
+  app.get('/api/reports/summary', requireAccessWhenLocked, async (req, res) => {
+    const mode = req.query.mode === 'monthly' || req.query.mode === 'yearly' ? req.query.mode : 'daily';
+    const periodKey = typeof req.query.period === 'string' ? req.query.period.slice(0, 12) : undefined;
+    const delivery = req.query.delivery === 'all' ? 'all' : 'sent';
+    const inst = typeof req.query.inst === 'string' ? req.query.inst.slice(0, 20) : undefined;
+    const outcome = typeof req.query.outcome === 'string' ? req.query.outcome.slice(0, 20) : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search.slice(0, 60) : undefined;
+    try {
+      await ensureAlertsHydrated();
+      const data = await getReportSummary({
+        mode,
+        periodKey,
+        delivery,
+        filters: { inst, outcome, search },
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(data);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to load report summary' });
+    }
+  });
+
+  app.get('/api/reports/telegram-logs', requireAccessWhenLocked, async (req, res) => {
+    const fromDate = typeof req.query.from === 'string' ? req.query.from.slice(0, 10) : undefined;
+    const toDate = typeof req.query.to === 'string' ? req.query.to.slice(0, 10) : undefined;
+    const category = typeof req.query.category === 'string' ? req.query.category.slice(0, 40) : undefined;
+    const status = typeof req.query.status === 'string' ? req.query.status.slice(0, 12) : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search.slice(0, 60) : undefined;
+    const limit = Number(req.query.limit) || 200;
+    const offset = Number(req.query.offset) || 0;
+    try {
+      const data = await getTelegramLogsReport({
+        fromDate,
+        toDate,
+        category,
+        status,
+        search,
+        limit,
+        offset,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(data);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to load Telegram logs' });
+    }
+  });
+
+  app.get('/api/reports/export', requireAccessWhenLocked, imageLimiter, async (req, res) => {
+    const rawTab = typeof req.query.tab === 'string' ? req.query.tab : 'daily';
+    const tab: 'daily' | 'monthly' | 'yearly' | 'telegram' =
+      rawTab === 'monthly' || rawTab === 'yearly' || rawTab === 'telegram' ? rawTab : 'daily';
+    const rawFmt = typeof req.query.format === 'string' ? req.query.format : 'pdf';
+    const format: 'pdf' | 'jpg' | 'csv' =
+      rawFmt === 'jpg' || rawFmt === 'csv' ? rawFmt : 'pdf';
+
+    try {
+      await ensureAlertsHydrated();
+      const todayStamp = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+
+      if (tab === 'telegram') {
+        const fromDate = typeof req.query.from === 'string' ? req.query.from.slice(0, 10) : undefined;
+        const toDate = typeof req.query.to === 'string' ? req.query.to.slice(0, 10) : undefined;
+        const category = typeof req.query.category === 'string' ? req.query.category.slice(0, 40) : undefined;
+        const status = typeof req.query.status === 'string' ? req.query.status.slice(0, 12) : undefined;
+        const search = typeof req.query.search === 'string' ? req.query.search.slice(0, 60) : undefined;
+        const logsRes = await getTelegramLogsReport({
+          fromDate,
+          toDate,
+          category,
+          status,
+          search,
+          limit: 500,
+        });
+        const subtitle = fromDate || toDate ? `${fromDate || 'start'} to ${toDate || 'today'}` : 'All Logged Sends';
+        const baseName = `vins-market-telegram-logs-${todayStamp}`;
+
+        if (format === 'csv') {
+          const buf = buildTelegramLogsCsv(logsRes);
+          res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+          res.setHeader('Content-Disposition', `attachment; filename="${baseName}.csv"`);
+          res.setHeader('Cache-Control', 'no-store');
+          return res.send(buf);
+        }
+        if (format === 'jpg') {
+          const buf = buildTelegramLogsJpg(logsRes, subtitle);
+          res.setHeader('Content-Type', 'image/jpeg');
+          res.setHeader('Content-Disposition', `attachment; filename="${baseName}.jpg"`);
+          res.setHeader('Cache-Control', 'no-store');
+          return res.send(buf);
+        }
+        const buf = await buildTelegramLogsPdf(logsRes, subtitle);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${baseName}.pdf"`);
+        res.setHeader('Cache-Control', 'no-store');
+        return res.send(buf);
+      }
+
+      const periodKey = typeof req.query.period === 'string' ? req.query.period.slice(0, 12) : undefined;
+      const delivery = req.query.delivery === 'all' ? 'all' : 'sent';
+      const inst = typeof req.query.inst === 'string' ? req.query.inst.slice(0, 20) : undefined;
+      const outcome = typeof req.query.outcome === 'string' ? req.query.outcome.slice(0, 20) : undefined;
+      const search = typeof req.query.search === 'string' ? req.query.search.slice(0, 60) : undefined;
+      const report = await getReportSummary({
+        mode: tab,
+        periodKey,
+        delivery,
+        filters: { inst, outcome, search },
+      });
+      const baseName = `vins-market-report-${report.mode}-${report.periodKey}`;
+
+      if (format === 'csv') {
+        const buf = buildTradesCsv(report);
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${baseName}.csv"`);
+        res.setHeader('Cache-Control', 'no-store');
+        return res.send(buf);
+      }
+      if (format === 'jpg') {
+        const buf = buildTradesJpg(report);
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Content-Disposition', `attachment; filename="${baseName}.jpg"`);
+        res.setHeader('Cache-Control', 'no-store');
+        return res.send(buf);
+      }
+      const buf = await buildTradesPdf(report);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${baseName}.pdf"`);
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(buf);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to export report' });
+    }
+  });
+
+  app.post('/api/reports/send-telegram', requireAdmin, actionLimiter, async (req, res) => {
+    const rawTab = typeof req.body?.tab === 'string' ? req.body.tab : 'daily';
+    const tab: 'daily' | 'monthly' | 'yearly' | 'telegram' =
+      rawTab === 'monthly' || rawTab === 'yearly' || rawTab === 'telegram' ? rawTab : 'daily';
+    const rawFmt = typeof req.body?.format === 'string' ? req.body.format : 'pdf';
+    const format: 'jpg' | 'pdf' | 'csv' =
+      rawFmt === 'jpg' || rawFmt === 'csv' ? rawFmt : 'pdf';
+
+    try {
+      await ensureAlertsHydrated();
+      const result = await dispatchReportToTelegram({
+        tab,
+        format,
+        periodKey: typeof req.body?.period === 'string' ? req.body.period.slice(0, 12) : undefined,
+        delivery: req.body?.delivery === 'all' ? 'all' : 'sent',
+        filters: {
+          inst: typeof req.body?.inst === 'string' ? req.body.inst.slice(0, 20) : undefined,
+          outcome: typeof req.body?.outcome === 'string' ? req.body.outcome.slice(0, 20) : undefined,
+          search: typeof req.body?.search === 'string' ? req.body.search.slice(0, 60) : undefined,
+        },
+        tgFilters: {
+          fromDate: typeof req.body?.from === 'string' ? req.body.from.slice(0, 10) : undefined,
+          toDate: typeof req.body?.to === 'string' ? req.body.to.slice(0, 10) : undefined,
+          category: typeof req.body?.category === 'string' ? req.body.category.slice(0, 40) : undefined,
+          status: typeof req.body?.status === 'string' ? req.body.status.slice(0, 12) : undefined,
+          search: typeof req.body?.search === 'string' ? req.body.search.slice(0, 60) : undefined,
+        },
+      });
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to send report to Telegram' });
     }
   });
 

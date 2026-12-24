@@ -1252,3 +1252,181 @@ export interface TomorrowOutlookResponse {
   aiSummary: TomorrowAiNewsSummary | null;
   aiError: string | null;
 }
+
+// ==========================================
+// Dedicated Reports & Telegram Audit Logs
+// ==========================================
+
+export type TelegramLogCategory =
+  | 'TRADE_ALERT'
+  | 'EXIT_SL_T1_T2'
+  | 'CUSTOM_ALERT'
+  | 'MORNING_TOKEN_CHECK'
+  | 'OPENING_BELL_BRIEF'
+  | 'PRE_MARKET_BATTLE_PLAN'
+  | 'TOMORROW_OUTLOOK'
+  | 'POST_MARKET_REPORT'
+  | 'DEDICATED_REPORT'
+  | 'TEST_MESSAGE'
+  | 'OTP_AUTH'
+  | 'OTHER';
+
+export type TelegramDeliveryType = 'text' | 'photo' | 'document';
+
+export interface TelegramLogMeta {
+  category: TelegramLogCategory;
+  title?: string;
+  symbol?: string | null;
+  contractLabel?: string | null;
+  relatedAlertId?: string | null;
+  redactPreview?: string | null;
+}
+
+export interface TelegramLogEntry {
+  id: string;
+  sentAt: string;
+  sessionDate: string; // YYYY-MM-DD (IST)
+  monthKey: string; // YYYY-MM (IST)
+  yearKey: string; // YYYY (IST)
+  category: TelegramLogCategory;
+  deliveryType: TelegramDeliveryType;
+  symbol: string | null;
+  contractLabel: string | null;
+  title: string;
+  messagePreview: string;
+  recipientMask: string;
+  ok: boolean;
+  deliveredCount: number;
+  totalTargets: number;
+  errorMessage: string | null;
+  relatedAlertId: string | null;
+}
+
+export type ReportPeriodMode = 'daily' | 'monthly' | 'yearly';
+export type ReportDeliveryScope = 'sent' | 'all';
+
+export interface ReportLegItem {
+  legNumber: number;
+  isReentry: boolean;
+  recommendedAtIst: string;
+  entryPrice: number;
+  stopLoss: number;
+  target1: number;
+  target2: number;
+  slHitTime: string | null;
+  t1HitTime: string | null;
+  t2HitTime: string | null;
+  exitPrice: number;
+  pointsMove: number;
+  pctMove: number;
+  oneLotCapital: number;
+  oneLotPnl: number;
+  oneLotRoiPct: number;
+  outcome: PostMarketOutcome;
+  outcomeLabel: string;
+}
+
+export interface ReportTradeRow {
+  alertId: string;
+  sessionDate: string; // YYYY-MM-DD (IST)
+  timeIso: string;
+  entryTimeIst: string; // HH:MM
+  sym: string;
+  name: string;
+  sector: string;
+  category: AlertCategory;
+  instrumentType: AlertInstrumentType;
+  contractLabel: string;
+  side: AlertSide;
+  optionType?: 'CE' | 'PE';
+  strike?: number;
+  lotSize: number;
+  entryPrice: number;
+  stopLoss: number;
+  target1: number;
+  target2: number;
+  slHitTime: string | null;
+  t1HitTime: string | null;
+  t2HitTime: string | null;
+  exitPrice: number;
+  currentPrice: number;
+  pointsMove: number;
+  pctMove: number;
+  oneLotCapital: number;
+  oneLotPnl: number;
+  oneLotRoiPct: number;
+  outcome: PostMarketOutcome;
+  outcomeLabel: string;
+  finalized: boolean;
+  telegramSent: boolean;
+  verdictNote: string;
+  legCount: number;
+  legs: ReportLegItem[];
+}
+
+export interface ReportPeriodRollup {
+  key: string; // YYYY-MM-DD for monthly view, YYYY-MM for yearly view
+  label: string; // e.g., "23 Dec" or "Dec 2026"
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  flat: number;
+  winRate: number;
+  t1Hits: number;
+  t2Hits: number;
+  slHits: number;
+  netPnl: number;
+  avgPnl: number;
+  telegramSentCount: number;
+}
+
+export interface ReportSummaryStats {
+  totalTrades: number;
+  uniqueInstruments: number;
+  reentryLegs: number;
+  wins: number;
+  losses: number;
+  flat: number;
+  winRate: number;
+  t1Hits: number;
+  t2Hits: number;
+  slHits: number;
+  netPnl: number;
+  avgPnl: number;
+  bestTradePnl: number;
+  worstTradePnl: number;
+  telegramSentTrades: number;
+  telegramDeliveryTotal: number;
+  telegramDeliveryOk: number;
+  telegramDeliveryFailed: number;
+  telegramSuccessRate: number;
+}
+
+export interface ReportSummaryResponse {
+  mode: ReportPeriodMode;
+  periodKey: string; // YYYY-MM-DD | YYYY-MM | YYYY
+  periodLabel: string;
+  delivery: ReportDeliveryScope;
+  generatedAt: string;
+  availableDates: string[];
+  availableMonths: string[];
+  availableYears: string[];
+  summary: ReportSummaryStats;
+  rollups: ReportPeriodRollup[];
+  trades: ReportTradeRow[];
+}
+
+export interface TelegramLogsResponse {
+  generatedAt: string;
+  total: number;
+  limit: number;
+  offset: number;
+  summary: {
+    total: number;
+    succeeded: number;
+    failed: number;
+    successRate: number;
+  };
+  logs: TelegramLogEntry[];
+}
+

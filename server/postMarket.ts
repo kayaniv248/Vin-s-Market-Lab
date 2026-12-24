@@ -236,15 +236,13 @@ export function updateJournalTelegramSent(ids: string[], sent: boolean) {
   loadJournalOnce();
   const idSet = new Set(ids);
   const byId = new Map<string, TriggeredAlert>();
-  let changed = false;
   for (const a of journal) {
-    if (idSet.has(a.id) && a.telegramSent !== sent) {
+    if (idSet.has(a.id)) {
       a.telegramSent = sent;
       byId.set(a.id, a);
-      changed = true;
     }
   }
-  if (changed) {
+  if (byId.size > 0) {
     saveJournal();
     trackDbWrite(dbMarkAlertsTelegramSent([...byId.keys()], byId));
   }
