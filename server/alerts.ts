@@ -15,7 +15,7 @@ import type {
 } from '../src/types/market.ts';
 import { fetchCandles, getMarketStatus, getSmartMoneySnapshot, getSwingLabSummary } from './dataService.ts';
 import { getOptionChain } from './options.ts';
-import { buildLevelsAndEconomics, FALLBACK_FNO_LOTS, getOptionBuySellSignals } from './optionSignals.ts';
+import { buildLevelsAndEconomics, computeDaysToExpiry, FALLBACK_FNO_LOTS, getOptionBuySellSignals } from './optionSignals.ts';
 import { getOrbBreakoutScan } from './orb.ts';
 import { calcAtr, detectDemandSupplyZones } from './smc.ts';
 import {
@@ -447,6 +447,42 @@ function escapeHtml(str: string): string {
 function istTimeLabel(iso: string): string {
   const d = new Date(new Date(iso).getTime() + 5.5 * 3600 * 1000);
   return `${d.toISOString().slice(11, 16)} IST`;
+}
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatExpiryInfo(
+  expiryIso: string | undefined,
+  instrumentType: TriggeredAlert['instrumentType'],
+  dteOverride?: number
+): { shortUpper: string; pretty: string; cycleLabel: string; dteLabel: string } | null {
+  if (!expiryIso || !/^\d{4}-\d{2}-\d{2}$/.test(expiryIso)) return null;
+  const d = new Date(`${expiryIso}T00:00:00.000Z`);
+  if (Number.isNaN(d.getTime())) return null;
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  const mon = SHORT_MONTHS[d.getUTCMonth()];
+  const yr = d.getUTCFullYear();
+  const nextWeek = new Date(d.getTime() + 7 * 86400 * 1000);
+  const isLastOfMonth = nextWeek.getUTCMonth() !== d.getUTCMonth();
+  const cycleLabel = instrumentType === 'STOCK_OPT' ? 'Monthly' : isLastOfMonth ? 'Monthly' : 'Weekly';
+  const dteVal = dteOverride != null && Number.isFinite(dteOverride) ? dteOverride : computeDaysToExpiry(expiryIso);
+  const dteLabel = dteVal < 1 ? '0 DTE' : `${Math.round(dteVal)} DTE`;
+  return {
+    shortUpper: `${day} ${mon.toUpperCase()} ${yr}`,
+    pretty: `${day} ${mon} ${yr}`,
+    cycleLabel,
+    dteLabel,
+  };
+}
+
+function fmtInrPrice(n: number): string {
+  return n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function fmtRelPct(level: number, entry: number, decimals: number): string {
+  if (!Number.isFinite(entry) || entry <= 0) return '';
+  const diff = ((level - entry) / entry) * 100;
+  return ` (${diff >= 0 ? '+' : ''}${diff.toFixed(decimals)}%)`;
 }
 
 function formatTelegramError(rawMsg: string, chatId?: string): string {
@@ -976,7 +1012,8 @@ async function emitAlert(
   payload: Omit<TriggeredAlert, 'id' | 'time' | 'telegramSent'>,
   bypassCooldown = false,
   skipLiveTelegram: boolean | (() => boolean) = false,
-  customTimeIso?: string
+  customTimeIso?: string,
+  tgMeta?: { dte?: number; timeStopMin?: number | null; oneLotCapital?: number }
 ): Promise<TriggeredAlert | null> {
   const now = Date.now();
   const prev = cooldowns.get(dedupeKey);
@@ -1021,34 +1058,62 @@ async function emitAlert(
   if (alerts.length > MAX_ALERTS) alerts.length = MAX_ALERTS;
   recordAlertInJournal(item);
 
-  // One stock/option alert = one separate Telegram message, delivered via paced FIFO queue
+  // One stock/option alert = one separate Telegram message (Draft 3 — Trader Ticket, zero fluff)
   if (!shouldSkipLiveTg && config.telegramEnabled && getTelegramCreds().configured) {
     const isOpt = payload.instrumentType === 'INDEX_OPT' || payload.instrumentType === 'STOCK_OPT';
-    const badge = isOpt
-      ? payload.side === 'BUY'
-        ? `🟢 OPTION BUY · ${payload.optionType || ''}`
-        : `🔴 OPTION SELL · ${payload.optionType || ''}`
-      : payload.side === 'BUY'
-        ? '🟢 BUY ALERT'
-        : '🔴 SELL ALERT';
     const displayLabel = payload.contractLabel || payload.sym;
-    const pctStr = `${payload.pct >= 0 ? '+' : ''}${payload.pct.toFixed(2)}%`;
-    const openStr = `${payload.fromOpen >= 0 ? '+' : ''}${payload.fromOpen.toFixed(2)}% from Open`;
-    const levelLine =
-      payload.stopLoss && payload.target1
-        ? `SL: ₹${payload.stopLoss.toLocaleString('en-IN')} · T1: ₹${payload.target1.toLocaleString('en-IN')}${payload.target2 ? ` · T2: ₹${payload.target2.toLocaleString('en-IN')}` : ''}${payload.lotSize ? ` · 1 Lot: ${payload.lotSize}` : ''}`
+    const entry = payload.entryPrice && payload.entryPrice > 0 ? payload.entryPrice : payload.ltp;
+    const pctDecimals = isOpt ? 1 : 2;
+    const sideIcon = payload.side === 'BUY' ? '🟢' : '🔴';
+    const exitPrefix = payload.isExitAlert ? 'EXIT · ' : '';
+
+    let headerLine: string;
+    const lines: string[] = [];
+
+    if (isOpt) {
+      const optWord = payload.optionType === 'CE' ? 'CALL' : payload.optionType === 'PE' ? 'PUT' : 'OPTION';
+      const expInfo = formatExpiryInfo(payload.expiry, payload.instrumentType, tgMeta?.dte);
+      const contractText =
+        expInfo && payload.strike && payload.optionType
+          ? `${payload.sym} ${expInfo.shortUpper} ${payload.strike} ${payload.optionType}`
+          : displayLabel;
+      headerLine = `<b>${sideIcon} ${exitPrefix}${payload.side} ${optWord} · ${escapeHtml(contractText)}</b>`;
+      lines.push(headerLine);
+      if (expInfo) {
+        lines.push(`Expiry: <b>${expInfo.pretty}</b> · ${expInfo.cycleLabel} (${expInfo.dteLabel})`);
+      } else if (payload.expiry) {
+        lines.push(`Expiry: <b>${escapeHtml(payload.expiry)}</b>`);
+      }
+      const lotText = payload.lotSize
+        ? payload.side === 'SELL' && tgMeta?.oneLotCapital && tgMeta.oneLotCapital > 0
+          ? ` | 1 Lot: ${payload.lotSize} (Margin ~₹${Math.round(tgMeta.oneLotCapital).toLocaleString('en-IN')})`
+          : ` | 1 Lot: ${payload.lotSize} (₹${Math.round(entry * payload.lotSize).toLocaleString('en-IN')})`
         : '';
-    const brokerLabel = BROKER_DEFINITIONS[payload.source]?.name || 'Market';
-    const msg = [
-      `<b>${badge} · ${escapeHtml(displayLabel)}</b>`,
-      `${isOpt ? 'Premium' : 'Price'}: <b>₹${payload.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b> (${pctStr} | ${openStr})`,
-      levelLine,
-      `Trigger: ${escapeHtml(payload.title)}`,
-      payload.detail ? escapeHtml(payload.detail) : '',
-      `Sector: ${escapeHtml(payload.sector)} · ${escapeHtml(brokerLabel)} Feed · ${istTimeLabel(time)}`,
-    ]
-      .filter(Boolean)
-      .join('\n');
+      lines.push(`Entry: <b>₹${fmtInrPrice(entry)}</b>${lotText}`);
+    } else {
+      const pctStr = `${payload.pct >= 0 ? '+' : ''}${payload.pct.toFixed(2)}%`;
+      headerLine = `<b>${sideIcon} ${exitPrefix}${payload.side} EQUITY · ${escapeHtml(displayLabel)}</b>`;
+      lines.push(headerLine);
+      lines.push(`Entry: <b>₹${fmtInrPrice(entry)}</b> (${pctStr})`);
+    }
+
+    if (!payload.isExitAlert) {
+      if (payload.stopLoss && payload.stopLoss > 0) {
+        lines.push(`SL: ₹${fmtInrPrice(payload.stopLoss)}${fmtRelPct(payload.stopLoss, entry, pctDecimals)}`);
+      }
+      if (payload.target1 && payload.target1 > 0) {
+        lines.push(`T1: ₹${fmtInrPrice(payload.target1)}${fmtRelPct(payload.target1, entry, pctDecimals)}`);
+      }
+      if (payload.target2 && payload.target2 > 0) {
+        lines.push(`T2: ₹${fmtInrPrice(payload.target2)}${fmtRelPct(payload.target2, entry, pctDecimals)}`);
+      }
+      if (isOpt && tgMeta?.timeStopMin && tgMeta.timeStopMin > 0) {
+        lines.push(`Time-Stop: ${tgMeta.timeStopMin} min`);
+      }
+    }
+
+    lines.push(`Time: ${istTimeLabel(time)}`);
+    const msg = lines.join('\n');
 
     const logCat: TelegramLogCategory = payload.isExitAlert
       ? 'EXIT_SL_T1_T2'
@@ -1662,6 +1727,8 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
           let underlyingEntry = sig.spot;
           let levelMethod = sig.levelMethod;
           let timeStopMin = sig.timeStopMin;
+          let dte = sig.dte;
+          let oneLotCapital = sig.oneLotCapital;
 
           if (anchor && anchor.price > 0 && sig.spot > 0) {
             const spotDiff = anchor.price - sig.spot;
@@ -1686,6 +1753,8 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             t2 = econ.target2;
             levelMethod = econ.levelMethod;
             timeStopMin = econ.timeStopMin;
+            dte = econ.dte;
+            oneLotCapital = econ.oneLotCapital;
           }
 
           const methodNote = levelMethod ? ` · ${levelMethod}` : '';
@@ -1721,7 +1790,8 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             },
             Boolean(options?.manual),
             shouldThrottleLiveTg,
-            anchor?.timeIso
+            anchor?.timeIso,
+            { dte, timeStopMin, oneLotCapital }
           );
           trackCreated(created);
         }
