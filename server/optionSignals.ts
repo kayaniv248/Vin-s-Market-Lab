@@ -174,34 +174,114 @@ function pickBestStrikeRow(
   return chain.rows[atmIdx] || null;
 }
 
-function buildLevelsAndEconomics(params: {
+export function computeDaysToExpiry(expiryIso: string): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(expiryIso || '').trim());
+  if (!m) return 5;
+  const nowIst = new Date(Date.now() + 19800 * 1000);
+  const todayUtcMs = Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), nowIst.getUTCDate());
+  const expUtcMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const calDays = Math.round((expUtcMs - todayUtcMs) / 86400000);
+  if (calDays <= 0) {
+    const minsLeft = Math.max(30, 15 * 60 + 30 - (nowIst.getUTCHours() * 60 + nowIst.getUTCMinutes()));
+    return Math.round(Math.max(0.2, minsLeft / 375) * 100) / 100;
+  }
+  return calDays;
+}
+
+export function buildLevelsAndEconomics(params: {
   action: AlertSide;
   entryPrice: number;
   lotSize: number;
   spot: number;
   isIndex: boolean;
+  delta?: number | null;
+  gamma?: number | null;
+  theta?: number | null;
+  expiry?: string;
+  spotRangePct?: number;
 }) {
-  const { action, entryPrice, lotSize, spot, isIndex } = params;
+  const { action, entryPrice, lotSize, spot, isIndex, expiry } = params;
+  const dte = expiry ? computeDaysToExpiry(expiry) : isIndex ? 3 : 12;
+  const absDelta = Math.max(0.22, Math.min(0.82, Math.abs(params.delta || (action === 'SELL' ? 0.3 : 0.52))));
+  const absGamma = Math.max(0, Math.min(0.05, Math.abs(params.gamma || 0)));
+
+  // Real intraday underlying volatility (clamped to realistic single-session bands)
+  const rawRangePct = Number.isFinite(params.spotRangePct) && (params.spotRangePct || 0) > 0
+    ? Number(params.spotRangePct)
+    : isIndex
+      ? 0.9
+      : 2.0;
+  const spotRiskPct = isIndex
+    ? Math.max(0.0028, Math.min(0.0075, (rawRangePct / 100) * 0.42))
+    : Math.max(0.0055, Math.min(0.016, (rawRangePct / 100) * 0.4));
+  const spotRiskPts = spot * spotRiskPct;
+
+  // Daily theta decay: prefer live Upstox Greek theta, otherwise approximate from time value / DTE
+  const liveThetaAbs = params.theta != null && Number.isFinite(params.theta) && params.theta !== 0
+    ? Math.abs(params.theta)
+    : null;
+  const estDailyTheta = liveThetaAbs ?? Math.min(entryPrice * 0.35, entryPrice / Math.max(1.5, dte * 1.6));
+  const isExpiryDay = dte <= 0.9;
+  const isShortDated = dte <= 3;
+
+  // Expected intraday holding fraction (faster exits required as expiry approaches)
+  const buyHoldFrac = isExpiryDay ? 0.25 : isShortDated ? 0.32 : 0.4;
+  const sellHoldFrac = isExpiryDay ? 0.45 : isShortDated ? 0.5 : 0.55;
+  const thetaDragBuy = Math.min(entryPrice * 0.14, estDailyTheta * buyHoldFrac);
+  const thetaGainSell = Math.min(entryPrice * 0.25, estDailyTheta * sellHoldFrac);
+
   let stopLoss: number;
   let target1: number;
   let target2: number;
   let oneLotCapital: number;
+  let timeStopMin: number | null = null;
+  let levelMethod: string;
 
   if (action === 'BUY') {
-    const slPct = isIndex ? 0.24 : 0.26;
-    const t1Pct = isIndex ? 0.36 : 0.4;
-    const t2Pct = isIndex ? 0.65 : 0.72;
-    stopLoss = roundOptionPrice(Math.max(0.5, entryPrice * (1 - slPct)));
-    target1 = roundOptionPrice(entryPrice * (1 + t1Pct));
-    target2 = roundOptionPrice(entryPrice * (1 + t2Pct));
+    // Delta + Gamma maps spot invalidation move to option premium move; theta slightly adds bleed risk
+    const gammaOffset = 0.5 * absGamma * spotRiskPts * spotRiskPts;
+    const rawSlMove = absDelta * spotRiskPts - gammaOffset + thetaDragBuy * 0.35;
+    const minSlPct = isExpiryDay ? 0.14 : 0.16;
+    const maxSlPct = isExpiryDay ? 0.22 : isIndex ? 0.26 : 0.28;
+    const slMove = Math.max(entryPrice * minSlPct, Math.min(entryPrice * maxSlPct, rawSlMove));
+
+    // Underlying 1.5R / 2.5R mapped with favorable Gamma convexity, minus expected theta decay
+    const spotT1 = spotRiskPts * 1.55;
+    const spotT2 = spotRiskPts * 2.6;
+    const rawT1Move = absDelta * spotT1 + 0.5 * absGamma * spotT1 * spotT1 - thetaDragBuy;
+    const rawT2Move = absDelta * spotT2 + 0.5 * absGamma * spotT2 * spotT2 - thetaDragBuy * 1.55;
+
+    const t1Move = Math.max(slMove * 1.35, Math.min(entryPrice * 0.9, rawT1Move));
+    const t2Move = Math.max(slMove * 2.15, Math.min(entryPrice * 1.5, rawT2Move));
+
+    stopLoss = roundOptionPrice(Math.max(0.5, entryPrice - slMove));
+    target1 = roundOptionPrice(entryPrice + t1Move);
+    target2 = roundOptionPrice(entryPrice + t2Move);
     oneLotCapital = Math.round(entryPrice * lotSize);
+    timeStopMin = isExpiryDay ? 45 : isShortDated ? 90 : 180;
+    levelMethod = liveThetaAbs != null
+      ? `Delta+Theta (DTE ${dte < 1 ? '0d' : `${Math.round(dte)}d`})`
+      : `Delta+DTE (${dte < 1 ? '0d' : `${Math.round(dte)}d`})`;
   } else {
-    // Option SELL (writing): profit when premium decays, SL above entry
-    stopLoss = roundOptionPrice(entryPrice * 1.32);
-    target1 = roundOptionPrice(Math.max(0.5, entryPrice * 0.62));
-    target2 = roundOptionPrice(Math.max(0.5, entryPrice * 0.35));
+    // Option SELL (writing): adverse gamma accelerates spike risk; theta contributes to target decay
+    const gammaOffset = 0.5 * absGamma * spotRiskPts * spotRiskPts;
+    const rawSlMove = absDelta * spotRiskPts + gammaOffset;
+    const minSlPct = isExpiryDay ? 0.22 : 0.24;
+    const maxSlPct = isExpiryDay ? 0.30 : 0.38;
+    const slMove = Math.max(entryPrice * minSlPct, Math.min(entryPrice * maxSlPct, rawSlMove));
+
+    const t1Decay = Math.max(entryPrice * 0.28, Math.min(entryPrice * 0.45, absDelta * spotRiskPts * 1.3 + thetaGainSell));
+    const t2Decay = Math.max(t1Decay * 1.4, Math.min(entryPrice * 0.68, absDelta * spotRiskPts * 2.2 + thetaGainSell * 1.7));
+
+    stopLoss = roundOptionPrice(entryPrice + slMove);
+    target1 = roundOptionPrice(Math.max(0.5, entryPrice - t1Decay));
+    target2 = roundOptionPrice(Math.max(0.5, entryPrice - t2Decay));
     // Approximate SPAN + Exposure margin for 1 lot option selling (~18% of contract value)
     oneLotCapital = Math.round(spot * lotSize * 0.18);
+    timeStopMin = isExpiryDay ? 90 : null;
+    levelMethod = liveThetaAbs != null
+      ? `Writer Δ+Γ+Θ (DTE ${dte < 1 ? '0d' : `${Math.round(dte)}d`})`
+      : `Writer Δ+DTE (${dte < 1 ? '0d' : `${Math.round(dte)}d`})`;
   }
 
   const riskPts = Math.abs(entryPrice - stopLoss);
@@ -218,6 +298,10 @@ function buildLevelsAndEconomics(params: {
     oneLotTarget1Profit: Math.round(t1Pts * lotSize),
     oneLotTarget2Profit: Math.round(t2Pts * lotSize),
     riskReward: `1 : ${rr.toFixed(1)}`,
+    dte: dte < 1 ? 0 : Math.round(dte),
+    theta: liveThetaAbs != null ? round2(params.theta!) : null,
+    timeStopMin,
+    levelMethod,
   };
 }
 
@@ -351,9 +435,12 @@ export async function getOptionBuySellSignals(force = false): Promise<OptionSign
     let entryPrice: number;
     let instrumentKey: string | undefined;
     let iv: number | null = null;
-    let delta: number | null = null;
+    let delta: number | null = 0.5;
+    let gamma: number | null = null;
+    let theta: number | null = null;
     let buildup: OptionBuildup = 'Neutral';
     let priceSource: 'upstox_live' | 'estimated' = 'estimated';
+    const idxRangePct = ix.low > 0 ? ((ix.high - ix.low) / ix.low) * 100 : Math.abs(ix.pct);
 
     if (chain) {
       const picked = pickBestStrikeRow(chain, optionType, action);
@@ -365,14 +452,15 @@ export async function getOptionBuySellSignals(force = false): Promise<OptionSign
         instrumentKey = leg.instrumentKey || undefined;
         iv = leg.iv > 0 ? leg.iv : null;
         delta = leg.delta !== 0 ? Math.abs(leg.delta) : 0.5;
+        gamma = leg.gamma !== 0 ? leg.gamma : null;
+        theta = leg.theta !== 0 ? leg.theta : null;
         buildup = leg.buildup;
         priceSource = leg.ltp > 0 ? 'upstox_live' : 'estimated';
       } else {
         const step = inferStrikeStep(ix.symbol, ix.ltp);
         strike = nearestStrike(ix.ltp, step);
         expiry = chain.expiry;
-        const rangePct = ix.low > 0 ? ((ix.high - ix.low) / ix.low) * 100 : 1.0;
-        entryPrice = estimateAtmPremium(ix.ltp, true, rangePct);
+        entryPrice = estimateAtmPremium(ix.ltp, true, idxRangePct || 1.0);
         delta = 0.52;
       }
     } else {
@@ -380,8 +468,7 @@ export async function getOptionBuySellSignals(force = false): Promise<OptionSign
       const offsetSteps = action === 'SELL' ? (optionType === 'CE' ? 2 : -2) : 0;
       strike = nearestStrike(ix.ltp, step) + offsetSteps * step;
       expiry = nextWeeklyOrMonthlyExpiry(true);
-      const rangePct = ix.low > 0 ? ((ix.high - ix.low) / ix.low) * 100 : 1.0;
-      entryPrice = estimateAtmPremium(ix.ltp, true, rangePct) * (action === 'SELL' ? 0.55 : 1);
+      entryPrice = estimateAtmPremium(ix.ltp, true, idxRangePct || 1.0) * (action === 'SELL' ? 0.55 : 1);
       entryPrice = roundOptionPrice(entryPrice);
       delta = action === 'SELL' ? 0.3 : 0.52;
     }
@@ -392,10 +479,16 @@ export async function getOptionBuySellSignals(force = false): Promise<OptionSign
       lotSize,
       spot: ix.ltp,
       isIndex: true,
+      delta,
+      gamma,
+      theta,
+      expiry,
+      spotRangePct: idxRangePct,
     });
 
     const absScore = Math.min(100, Math.max(45, 50 + Math.abs(bullScore) * 12));
     const conviction: 'HIGH' | 'MEDIUM' = absScore >= 72 ? 'HIGH' : 'MEDIUM';
+    const decayTag = econ.timeStopMin ? ` · ${econ.timeStopMin}m time-stop` : '';
 
     signals.push({
       id: `idx:${ix.symbol}:${strike}:${optionType}:${action}`,
@@ -424,11 +517,15 @@ export async function getOptionBuySellSignals(force = false): Promise<OptionSign
       riskReward: econ.riskReward,
       iv,
       delta,
+      theta: econ.theta,
+      dte: econ.dte,
+      timeStopMin: econ.timeStopMin,
+      levelMethod: econ.levelMethod,
       pcr,
       buildup,
       conviction,
       score: absScore,
-      rationale: reasons.slice(0, 3).join(' · '),
+      rationale: `${reasons.slice(0, 2).join(' · ')} · ${econ.levelMethod}${decayTag}`,
       priceSource,
       updatedAt: nowIso,
     });
@@ -534,6 +631,8 @@ export async function getOptionBuySellSignals(force = false): Promise<OptionSign
     let instrumentKey: string | undefined;
     let iv: number | null = null;
     let delta: number | null = null;
+    let gammaVal: number | null = null;
+    let thetaVal: number | null = null;
     let buildup: OptionBuildup = isBullish ? 'Long Buildup' : 'Short Buildup';
     let priceSource: 'upstox_live' | 'estimated' = 'estimated';
 
@@ -547,6 +646,8 @@ export async function getOptionBuySellSignals(force = false): Promise<OptionSign
         instrumentKey = leg.instrumentKey || undefined;
         iv = leg.iv > 0 ? leg.iv : null;
         delta = leg.delta !== 0 ? Math.abs(leg.delta) : 0.52;
+        gammaVal = leg.gamma !== 0 ? leg.gamma : null;
+        thetaVal = leg.theta !== 0 ? leg.theta : null;
         buildup = leg.buildup;
         priceSource = leg.ltp > 0 ? 'upstox_live' : 'estimated';
         if (pcr != null) reasons.push(`PCR ${pcr.toFixed(2)}`);
@@ -567,16 +668,23 @@ export async function getOptionBuySellSignals(force = false): Promise<OptionSign
       delta = 0.52;
     }
 
+    const stockRangePct = st.low > 0 ? ((st.high - st.low) / st.low) * 100 : Math.abs(st.pct);
     const econ = buildLevelsAndEconomics({
       action,
       entryPrice,
       lotSize,
       spot: st.ltp,
       isIndex: false,
+      delta,
+      gamma: gammaVal,
+      theta: thetaVal,
+      expiry,
+      spotRangePct: stockRangePct,
     });
 
     const convictionScore = Math.min(98, Math.max(55, Math.round(52 + Math.abs(score) * 8 + Math.abs(st.pct) * 3)));
     const conviction: 'HIGH' | 'MEDIUM' = convictionScore >= 76 ? 'HIGH' : 'MEDIUM';
+    const decayTag = econ.timeStopMin ? ` · ${econ.timeStopMin}m time-stop` : '';
 
     signals.push({
       id: `stk:${st.sym}:${strike}:${optionType}:${action}`,
@@ -605,11 +713,15 @@ export async function getOptionBuySellSignals(force = false): Promise<OptionSign
       riskReward: econ.riskReward,
       iv,
       delta,
+      theta: econ.theta,
+      dte: econ.dte,
+      timeStopMin: econ.timeStopMin,
+      levelMethod: econ.levelMethod,
       pcr,
       buildup,
       conviction,
       score: convictionScore,
-      rationale: reasons.slice(0, 3).join(' · '),
+      rationale: `${reasons.slice(0, 2).join(' · ')} · ${econ.levelMethod}${decayTag}`,
       priceSource,
       updatedAt: nowIso,
     });

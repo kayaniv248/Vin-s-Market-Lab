@@ -593,6 +593,10 @@ export interface OptionSignalItem {
   riskReward: string;
   iv: number | null;
   delta: number | null;
+  theta?: number | null;
+  dte?: number;
+  timeStopMin?: number | null;
+  levelMethod?: string;
   pcr: number | null;
   buildup: OptionBuildup;
   conviction: 'HIGH' | 'MEDIUM';

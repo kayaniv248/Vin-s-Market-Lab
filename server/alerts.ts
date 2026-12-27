@@ -15,7 +15,7 @@ import type {
 } from '../src/types/market.ts';
 import { fetchCandles, getMarketStatus, getSmartMoneySnapshot, getSwingLabSummary } from './dataService.ts';
 import { getOptionChain } from './options.ts';
-import { FALLBACK_FNO_LOTS, getOptionBuySellSignals } from './optionSignals.ts';
+import { buildLevelsAndEconomics, FALLBACK_FNO_LOTS, getOptionBuySellSignals } from './optionSignals.ts';
 import { getOrbBreakoutScan } from './orb.ts';
 import { calcAtr, detectDemandSupplyZones } from './smc.ts';
 import {
@@ -1170,6 +1170,60 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
       });
     }
 
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+    const computeEquityAdaptiveLevels = (params: {
+      side: AlertSide;
+      entry: number;
+      mode: 'MOMENTUM' | 'ORB_VWAP' | 'OPTION_OI';
+      high?: number;
+      low?: number;
+      vwap?: number;
+      orbHigh?: number;
+      orbLow?: number;
+    }) => {
+      const { side, entry, mode } = params;
+      const dir = side === 'BUY' ? 1 : -1;
+      const hasRange = params.high != null && params.low != null && params.high > params.low && params.low > 0;
+      const dayRange = hasRange
+        ? params.high! - params.low!
+        : entry * (mode === 'OPTION_OI' ? 0.006 : 0.012);
+
+      let risk: number;
+      let label: string;
+
+      if (mode === 'ORB_VWAP' && params.orbHigh && params.orbLow && params.orbHigh >= params.orbLow) {
+        const orbRange = Math.max(entry * 0.002, params.orbHigh - params.orbLow);
+        const orbMid = (params.orbHigh + params.orbLow) / 2;
+        const vwapAnchor = params.vwap && params.vwap > 0 ? params.vwap : orbMid;
+        const buf = entry * 0.0012;
+        const structStop = side === 'BUY' ? Math.min(vwapAnchor, orbMid) - buf : Math.max(vwapAnchor, orbMid) + buf;
+        const rawRisk = side === 'BUY' ? entry - structStop : structStop - entry;
+        const minRisk = Math.max(entry * 0.0035, orbRange * 0.35);
+        const maxRisk = Math.min(entry * 0.03, Math.max(entry * 0.018, dayRange * 0.55));
+        risk = Math.max(minRisk, Math.min(maxRisk, rawRisk > 0 ? rawRisk : orbRange * 0.6));
+        label = 'SL: ORB/VWAP';
+      } else if (mode === 'OPTION_OI') {
+        risk = Math.max(entry * 0.0025, Math.min(entry * 0.0095, dayRange * 0.32));
+        label = 'SL: Index-Range';
+      } else {
+        const minRisk = Math.max(entry * 0.0045, dayRange * 0.22);
+        const maxRisk = Math.min(entry * 0.022, Math.max(entry * 0.008, dayRange * 0.45));
+        risk = Math.max(minRisk, Math.min(maxRisk, dayRange * 0.32));
+        label = 'SL: Range-Vol';
+      }
+
+      const stopLoss = round2(Math.max(0.05, entry - dir * risk));
+      const target1 = round2(Math.max(0.05, entry + dir * risk * 1.5));
+      const target2 = round2(Math.max(0.05, entry + dir * risk * 2.5));
+      const riskPct = entry > 0 ? (risk / entry) * 100 : 0;
+      return {
+        stopLoss,
+        target1,
+        target2,
+        note: `${label} · Risk ${riskPct.toFixed(2)}% · R:R 1:1.5 / 1:2.5`,
+      };
+    };
+
     // 1. Evaluate custom user price alerts (BUY ABOVE / SELL BELOW)
     for (const rule of rules) {
       if (!rule.active) continue;
@@ -1227,6 +1281,13 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
       for (const st of buyCands.slice(0, 25)) {
         const anchor = await getAnchor(st.sym);
         const entry = anchor?.price ?? st.ltp;
+        const lv = computeEquityAdaptiveLevels({
+          side: 'BUY',
+          entry,
+          mode: 'MOMENTUM',
+          high: st.high,
+          low: st.low,
+        });
         const created = await emitAlert(
           `mom:BUY:${st.sym}`,
           {
@@ -1236,7 +1297,7 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             side: 'BUY',
             category: 'MOMENTUM',
             title: `Strong Open Buying Surge (≥ +${thresh}%)`,
-            detail: `Trading near Day High (₹${st.high.toFixed(2)}) with +${st.fromOpen.toFixed(2)}% move since open`,
+            detail: `Trading near Day High (₹${st.high.toFixed(2)}) with +${st.fromOpen.toFixed(2)}% move since open · ${lv.note}`,
             ltp: entry,
             pct: st.pct,
             fromOpen: st.fromOpen,
@@ -1244,9 +1305,9 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             instrumentType: 'EQUITY',
             contractLabel: st.sym,
             entryPrice: entry,
-            stopLoss: Math.round(entry * 0.99 * 100) / 100,
-            target1: Math.round(entry * 1.015 * 100) / 100,
-            target2: Math.round(entry * 1.025 * 100) / 100,
+            stopLoss: lv.stopLoss,
+            target1: lv.target1,
+            target2: lv.target2,
             lotSize: resolveLot(st.sym, entry),
           },
           Boolean(options?.manual),
@@ -1259,6 +1320,13 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
       for (const st of sellCands.slice(0, 25)) {
         const anchor = await getAnchor(st.sym);
         const entry = anchor?.price ?? st.ltp;
+        const lv = computeEquityAdaptiveLevels({
+          side: 'SELL',
+          entry,
+          mode: 'MOMENTUM',
+          high: st.high,
+          low: st.low,
+        });
         const created = await emitAlert(
           `mom:SELL:${st.sym}`,
           {
@@ -1268,7 +1336,7 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             side: 'SELL',
             category: 'MOMENTUM',
             title: `Heavy Open Selling Breakdown (≤ -${thresh}%)`,
-            detail: `Trading near Day Low (₹${st.low.toFixed(2)}) with ${st.fromOpen.toFixed(2)}% drop since open`,
+            detail: `Trading near Day Low (₹${st.low.toFixed(2)}) with ${st.fromOpen.toFixed(2)}% drop since open · ${lv.note}`,
             ltp: entry,
             pct: st.pct,
             fromOpen: st.fromOpen,
@@ -1276,9 +1344,9 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             instrumentType: 'EQUITY',
             contractLabel: st.sym,
             entryPrice: entry,
-            stopLoss: Math.round(entry * 1.01 * 100) / 100,
-            target1: Math.round(entry * 0.985 * 100) / 100,
-            target2: Math.round(entry * 0.975 * 100) / 100,
+            stopLoss: lv.stopLoss,
+            target1: lv.target1,
+            target2: lv.target2,
             lotSize: resolveLot(st.sym, entry),
           },
           Boolean(options?.manual),
@@ -1427,6 +1495,13 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             pcrShift >= 0.12 ||
             (summary.totalCallOiChg < -100000 && summary.totalPutOiChg > 100000)
           ) {
+            const lv = computeEquityAdaptiveLevels({
+              side: 'BUY',
+              entry,
+              mode: 'OPTION_OI',
+              high: q?.high,
+              low: q?.low,
+            });
             const reason =
               pcrShift >= 0.12
                 ? `PCR jumped +${pcrShift.toFixed(2)} to ${pcr.toFixed(2)}`
@@ -1442,7 +1517,7 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 side: 'BUY',
                 category: 'OPTION_OI',
                 title: `Bullish Option OI Shift · ${reason}`,
-                detail: `Max Pain ${summary.maxPain ?? '—'} · Put Support ${summary.maxPutOiStrike ?? '—'} · Call Resistance ${summary.maxCallOiStrike ?? '—'}`,
+                detail: `Max Pain ${summary.maxPain ?? '—'} · Put Support ${summary.maxPutOiStrike ?? '—'} · Call Resistance ${summary.maxCallOiStrike ?? '—'} · ${lv.note}`,
                 ltp: entry,
                 pct,
                 fromOpen,
@@ -1450,9 +1525,9 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 instrumentType: 'EQUITY',
                 contractLabel: idxSym,
                 entryPrice: entry,
-                stopLoss: Math.round(entry * 0.994 * 100) / 100,
-                target1: Math.round(entry * 1.008 * 100) / 100,
-                target2: Math.round(entry * 1.014 * 100) / 100,
+                stopLoss: lv.stopLoss,
+                target1: lv.target1,
+                target2: lv.target2,
                 lotSize: resolveLot(idxSym, entry),
               },
               Boolean(options?.manual),
@@ -1466,6 +1541,13 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             pcrShift <= -0.12 ||
             (summary.totalPutOiChg < -100000 && summary.totalCallOiChg > 100000)
           ) {
+            const lv = computeEquityAdaptiveLevels({
+              side: 'SELL',
+              entry,
+              mode: 'OPTION_OI',
+              high: q?.high,
+              low: q?.low,
+            });
             const reason =
               pcrShift <= -0.12
                 ? `PCR dropped ${pcrShift.toFixed(2)} to ${pcr.toFixed(2)}`
@@ -1481,7 +1563,7 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 side: 'SELL',
                 category: 'OPTION_OI',
                 title: `Bearish Option OI Shift · ${reason}`,
-                detail: `Max Pain ${summary.maxPain ?? '—'} · Call Resistance ${summary.maxCallOiStrike ?? '—'} · Put Support ${summary.maxPutOiStrike ?? '—'}`,
+                detail: `Max Pain ${summary.maxPain ?? '—'} · Call Resistance ${summary.maxCallOiStrike ?? '—'} · Put Support ${summary.maxPutOiStrike ?? '—'} · ${lv.note}`,
                 ltp: entry,
                 pct,
                 fromOpen,
@@ -1489,9 +1571,9 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 instrumentType: 'EQUITY',
                 contractLabel: idxSym,
                 entryPrice: entry,
-                stopLoss: Math.round(entry * 1.006 * 100) / 100,
-                target1: Math.round(entry * 0.992 * 100) / 100,
-                target2: Math.round(entry * 0.986 * 100) / 100,
+                stopLoss: lv.stopLoss,
+                target1: lv.target1,
+                target2: lv.target2,
                 lotSize: resolveLot(idxSym, entry),
               },
               Boolean(options?.manual),
@@ -1515,6 +1597,17 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
         for (const sig of topSignals) {
           const anchor = await getAnchor(sig.sym);
           const entry = anchor?.price ?? sig.ltp;
+          const q = quoteBySym.get(sig.sym);
+          const lv = computeEquityAdaptiveLevels({
+            side: sig.side,
+            entry,
+            mode: 'ORB_VWAP',
+            high: q?.high,
+            low: q?.low,
+            vwap: sig.vwap,
+            orbHigh: sig.orbHigh,
+            orbLow: sig.orbLow,
+          });
           const levelText =
             sig.side === 'BUY'
               ? `15m ORB High ₹${sig.orbHigh.toLocaleString('en-IN')}`
@@ -1528,7 +1621,7 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
               side: sig.side,
               category: 'ORB_VWAP',
               title: `${sig.signalLabel} (${sig.volSpike.toFixed(1)}x Vol)`,
-              detail: `${levelText} · VWAP ₹${sig.vwap.toLocaleString('en-IN')} (${sig.vwapDistPct >= 0 ? '+' : ''}${sig.vwapDistPct.toFixed(2)}%)`,
+              detail: `${levelText} · VWAP ₹${sig.vwap.toLocaleString('en-IN')} (${sig.vwapDistPct >= 0 ? '+' : ''}${sig.vwapDistPct.toFixed(2)}%) · ${lv.note}`,
               ltp: entry,
               pct: sig.pct,
               fromOpen: sig.fromOpen,
@@ -1536,18 +1629,9 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
               instrumentType: 'EQUITY',
               contractLabel: sig.sym,
               entryPrice: entry,
-              stopLoss:
-                sig.side === 'BUY'
-                  ? Math.round(entry * 0.99 * 100) / 100
-                  : Math.round(entry * 1.01 * 100) / 100,
-              target1:
-                sig.side === 'BUY'
-                  ? Math.round(entry * 1.015 * 100) / 100
-                  : Math.round(entry * 0.985 * 100) / 100,
-              target2:
-                sig.side === 'BUY'
-                  ? Math.round(entry * 1.025 * 100) / 100
-                  : Math.round(entry * 0.975 * 100) / 100,
+              stopLoss: lv.stopLoss,
+              target1: lv.target1,
+              target2: lv.target2,
               lotSize: resolveLot(sig.sym, entry),
             },
             Boolean(options?.manual),
@@ -1569,12 +1653,15 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
 
         for (const sig of allOptSignals) {
           const anchor = await getAnchor(sig.sym);
+          const q = quoteBySym.get(sig.sym);
           const delta = sig.delta ?? 0.5;
           let entry = sig.entryPrice;
           let sl = sig.stopLoss;
           let t1 = sig.target1;
           let t2 = sig.target2;
           let underlyingEntry = sig.spot;
+          let levelMethod = sig.levelMethod;
+          let timeStopMin = sig.timeStopMin;
 
           if (anchor && anchor.price > 0 && sig.spot > 0) {
             const spotDiff = anchor.price - sig.spot;
@@ -1582,16 +1669,27 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             const minOpt = Math.max(1, Math.round(sig.entryPrice * 0.35 * 20) / 20);
             entry = Math.max(minOpt, Math.round((sig.entryPrice + optDiff) * 20) / 20);
             underlyingEntry = anchor.price;
-            if (sig.action === 'BUY') {
-              sl = Math.max(0.25, Math.min(Math.round((entry - 0.15) * 20) / 20, Math.round(entry * 0.75 * 20) / 20));
-              t1 = Math.round(entry * 1.38 * 20) / 20;
-              t2 = Math.round(entry * 1.7 * 20) / 20;
-            } else {
-              sl = Math.round(entry * 1.32 * 20) / 20;
-              t1 = Math.max(0.25, Math.round(entry * 0.62 * 20) / 20);
-              t2 = Math.max(0.25, Math.round(entry * 0.35 * 20) / 20);
-            }
+            const econ = buildLevelsAndEconomics({
+              action: sig.action,
+              entryPrice: entry,
+              lotSize: sig.lotSize,
+              spot: anchor.price,
+              isIndex: sig.segment === 'INDEX',
+              delta,
+              gamma: null,
+              theta: sig.theta ?? null,
+              expiry: sig.expiry,
+              spotRangePct: q && q.low > 0 ? ((q.high - q.low) / q.low) * 100 : undefined,
+            });
+            sl = econ.stopLoss;
+            t1 = econ.target1;
+            t2 = econ.target2;
+            levelMethod = econ.levelMethod;
+            timeStopMin = econ.timeStopMin;
           }
+
+          const methodNote = levelMethod ? ` · ${levelMethod}` : '';
+          const decayNote = timeStopMin ? ` · ${timeStopMin}m time-stop` : '';
 
           const created = await emitAlert(
             `optsig:${sig.segment}:${sig.sym}:${sig.action}:${sig.optionType}:${sig.strike}`,
@@ -1602,7 +1700,7 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
               side: sig.action,
               category: 'OPTION_SIGNAL',
               title: `${sig.action} ${sig.contractLabel} (${sig.conviction} · 1 Lot = ${sig.lotSize})`,
-              detail: `Entry ₹${entry} · SL ₹${sl} · T1 ₹${t1} · T2 ₹${t2} · ${sig.rationale}`,
+              detail: `Entry ₹${entry} · SL ₹${sl} · T1 ₹${t1} · T2 ₹${t2}${methodNote}${decayNote} · ${sig.rationale}`,
               ltp: entry,
               pct: sig.spotPct,
               fromOpen: sig.fromOpen,
