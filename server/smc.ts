@@ -1,4 +1,4 @@
-import type { Candle, SmcRead, SmcZone, SrZone, StructureEvent } from '../src/types/market.ts';
+import type { Candle, DemandSupplyZone, SmcRead, SmcZone, SrZone, StructureEvent } from '../src/types/market.ts';
 
 function r2(v: number): number {
   return Math.round(v * 100) / 100;
@@ -292,6 +292,282 @@ function detectFvgs(candles: Candle[], atr: number[]): SmcZone[] {
   return fvgs.slice(-8);
 }
 
+/**
+ * Deterministic Demand & Supply Zone Detection Engine.
+ * Scans ALL provided candles (no 50/100/200 cap), detects basing clusters
+ * preceding strong displacement legs, scores 0-100 (normalizing out missing volume),
+ * and tracks lifecycle strictly forward after confirmation (zero look-ahead bias).
+ */
+export function detectDemandSupplyZones(
+  candles: Candle[],
+  atrInput?: number[],
+  eventsInput?: StructureEvent[],
+  swingsInput?: SwingPoint[]
+): DemandSupplyZone[] {
+  const n = candles.length;
+  if (n < 20) return [];
+
+  const atr = atrInput && atrInput.length === n ? atrInput : calcAtr(candles, 14);
+  const swings = swingsInput ?? findSwings(candles, 3);
+  const events = eventsInput ?? detectStructureEvents(candles, swings).events;
+  const lastTime = candles[n - 1].time;
+
+  // Check whether real volume exists in the dataset
+  const hasVolumeData = candles.some((c) => c.volume > 0);
+
+  // Rolling 20-bar average volume
+  const avgVol: number[] = new Array(n).fill(0);
+  if (hasVolumeData) {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      sum += candles[i].volume;
+      if (i >= 20) sum -= candles[i - 20].volume;
+      avgVol[i] = sum / Math.min(i + 1, 20);
+    }
+  }
+
+  // Index structure events by candle timestamp for fast BOS/CHoCH lookup
+  const eventsByTime = new Map<number, StructureEvent[]>();
+  for (const ev of events) {
+    const arr = eventsByTime.get(ev.time);
+    if (arr) arr.push(ev);
+    else eventsByTime.set(ev.time, [ev]);
+  }
+
+  const rawZones: DemandSupplyZone[] = [];
+
+  for (let i = 4; i < n - 3; i++) {
+    const curAtr = atr[i] > 0 ? atr[i] : Math.max(candles[i].high - candles[i].low, candles[i].close * 0.01);
+    const bar = candles[i];
+    const barRange = bar.high - bar.low;
+    const barBody = Math.abs(bar.close - bar.open);
+    const isBullBar = bar.close > bar.open;
+    const isBearBar = bar.close < bar.open;
+
+    // Require meaningful expansion candle (body >= 0.75 ATR and >= 45% of range)
+    if (barBody < curAtr * 0.75 || barRange <= 0 || barBody / barRange < 0.45) continue;
+    const type: 'demand' | 'supply' = isBullBar ? 'demand' : isBearBar ? 'supply' : 'demand';
+
+    // Measure 3-bar departure leg move from base edge
+    const confirmIdx = Math.min(n - 1, i + 2);
+    const legEndIdx = Math.min(n - 1, i + 3);
+    const depExtreme =
+      type === 'demand'
+        ? Math.max(...candles.slice(i, legEndIdx + 1).map((c) => c.high))
+        : Math.min(...candles.slice(i, legEndIdx + 1).map((c) => c.low));
+
+    // Find 1-3 preceding base / consolidation candles
+    let baseEnd = i - 1;
+    let baseStart = baseEnd;
+    for (let k = baseEnd - 1; k >= Math.max(0, baseEnd - 2); k--) {
+      const bc = candles[k];
+      const bcBody = Math.abs(bc.close - bc.open);
+      const bcRange = bc.high - bc.low;
+      if (bcRange <= curAtr * 1.3 && bcBody <= curAtr * 0.85) {
+        baseStart = k;
+      } else {
+        break;
+      }
+    }
+
+    const baseSlice = candles.slice(baseStart, baseEnd + 1);
+    const baseHigh = Math.max(...baseSlice.map((c) => c.high));
+    const baseLow = Math.min(...baseSlice.map((c) => c.low));
+    const baseBodyHigh = Math.max(...baseSlice.map((c) => Math.max(c.open, c.close)));
+    const baseBodyLow = Math.min(...baseSlice.map((c) => Math.min(c.open, c.close)));
+    const baseHeight = baseHigh - baseLow;
+    if (baseHeight <= 0 || baseHeight > curAtr * 2.2) continue;
+
+    // Keep boundaries tight & actionable
+    const distal = type === 'demand' ? baseLow : baseHigh;
+    const proximal =
+      type === 'demand'
+        ? baseHeight <= curAtr * 1.15
+          ? baseHigh
+          : baseBodyHigh
+        : baseHeight <= curAtr * 1.15
+          ? baseLow
+          : baseBodyLow;
+
+    if (type === 'demand' && proximal <= distal) continue;
+    if (type === 'supply' && proximal >= distal) continue;
+
+    const moveDist = type === 'demand' ? depExtreme - proximal : proximal - depExtreme;
+    const departureAtr = moveDist / curAtr;
+    if (departureAtr < 1.6) continue;
+
+    // 1. Structure confirmation (BOS/CHoCH during departure leg)
+    let hasBos = false;
+    for (let k = i; k <= legEndIdx; k++) {
+      const evs = eventsByTime.get(candles[k].time);
+      if (evs && evs.some((ev) => (type === 'demand' ? ev.dir === 'bull' : ev.dir === 'bear'))) {
+        hasBos = true;
+        break;
+      }
+    }
+
+    // 2. Fair Value Gap created inside the departure leg
+    let hasFvg = false;
+    const minGap = curAtr * 0.2;
+    for (let k = i; k <= legEndIdx; k++) {
+      if (k < 2) continue;
+      const a = candles[k - 2];
+      const c = candles[k];
+      if (type === 'demand' && c.low > a.high + minGap) hasFvg = true;
+      if (type === 'supply' && c.high < a.low - minGap) hasFvg = true;
+    }
+
+    // 3. Liquidity sweep prior to / inside the base (sweeping prior 15-bar extreme)
+    const lookbackStart = Math.max(0, baseStart - 15);
+    let hasSweep = false;
+    if (baseStart > lookbackStart + 2) {
+      const priorSlice = candles.slice(lookbackStart, baseStart);
+      if (type === 'demand') {
+        const priorLow = Math.min(...priorSlice.map((c) => c.low));
+        hasSweep = baseSlice.some((c) => c.low < priorLow && c.close > priorLow);
+      } else {
+        const priorHigh = Math.max(...priorSlice.map((c) => c.high));
+        hasSweep = baseSlice.some((c) => c.high > priorHigh && c.close < priorHigh);
+      }
+    }
+
+    // 4. Volume confirmation at departure (strictly null if dataset has no volume)
+    let volumeConfirmed: boolean | null = null;
+    let volPoints: number | null = null;
+    if (hasVolumeData) {
+      const baseAvg = avgVol[i - 1] || avgVol[i] || 0;
+      const depVol = Math.max(bar.volume, candles[Math.min(n - 1, i + 1)].volume);
+      if (baseAvg > 0) {
+        const ratio = depVol / baseAvg;
+        volumeConfirmed = ratio >= 1.25;
+        volPoints = ratio >= 1.8 ? 15 : ratio >= 1.35 ? 11 : ratio >= 1.1 ? 6 : 2;
+      }
+    }
+
+    // 5. Strict forward lifecycle & retest tracking (starts strictly after confirmIdx — no look-ahead)
+    const zoneWidth = Math.max(Math.abs(proximal - distal), curAtr * 0.05);
+    let status: DemandSupplyZone['status'] = 'Fresh';
+    let retests = 0;
+    let insideVisit = false;
+    let maxPenetration = 0;
+    let endTime = lastTime;
+
+    for (let k = confirmIdx + 1; k < n; k++) {
+      const kc = candles[k];
+      const kAtr = atr[k] > 0 ? atr[k] : curAtr;
+      const invBuffer = kAtr * 0.25;
+
+      // Candle-close invalidation with ATR volatility buffer (wicks alone don't invalidate)
+      if (type === 'demand' && kc.close < distal - invBuffer) {
+        status = 'Invalidated';
+        endTime = kc.time;
+        break;
+      }
+      if (type === 'supply' && kc.close > distal + invBuffer) {
+        status = 'Invalidated';
+        endTime = kc.time;
+        break;
+      }
+
+      const entered =
+        type === 'demand' ? kc.low <= proximal && kc.high >= distal : kc.high >= proximal && kc.low <= distal;
+      if (entered) {
+        const pen =
+          type === 'demand'
+            ? (proximal - Math.max(kc.low, distal)) / zoneWidth
+            : (Math.min(kc.high, distal) - proximal) / zoneWidth;
+        if (pen > maxPenetration) maxPenetration = pen;
+        if (!insideVisit) {
+          retests += 1;
+          insideVisit = true;
+        }
+      } else {
+        insideVisit = false;
+      }
+    }
+
+    if (status !== 'Invalidated') {
+      if (retests === 0) status = 'Fresh';
+      else if (maxPenetration >= 0.85 || retests >= 3) status = 'Mitigated';
+      else status = 'Tested';
+    }
+
+    // 6. Weighted 0-100 Score (normalized when volume is unavailable)
+    const depPoints = departureAtr >= 3.5 ? 30 : departureAtr >= 2.6 ? 24 : departureAtr >= 2.0 ? 18 : 12;
+    const structPoints = hasBos ? 20 : 6;
+    const freshPoints =
+      status === 'Fresh' ? 20 : status === 'Tested' ? (retests === 1 ? 14 : 9) : status === 'Mitigated' ? 4 : 0;
+    const confluencePoints = (hasFvg ? 9 : 0) + (hasSweep ? 6 : 0);
+
+    const rawEarned = depPoints + structPoints + freshPoints + confluencePoints + (volPoints ?? 0);
+    const rawMax = volPoints !== null ? 100 : 85;
+    const score = Math.max(0, Math.min(100, Math.round((rawEarned / rawMax) * 100)));
+    const grade: DemandSupplyZone['grade'] =
+      score >= 85 ? 'Very Strong' : score >= 70 ? 'Strong' : score >= 55 ? 'Moderate' : 'Weak';
+
+    rawZones.push({
+      id: `${type}:${candles[baseStart].time}`,
+      type,
+      proximal: r2(proximal),
+      distal: r2(distal),
+      t1: candles[baseStart].time,
+      t2: endTime,
+      confirmedAt: candles[confirmIdx].time,
+      score,
+      grade,
+      status,
+      retests,
+      volumeConfirmed,
+      hasBos,
+      hasFvg,
+      hasSweep,
+      departureAtr: r2(departureAtr),
+      widthPct: r2((Math.abs(proximal - distal) / Math.max(proximal, 1)) * 100),
+      breakdown: {
+        departure: depPoints,
+        volume: volPoints,
+        structure: structPoints,
+        freshness: freshPoints,
+        fvgOrSweep: confluencePoints,
+      },
+    });
+  }
+
+  // Deduplicate overlapping zones of same type (keep higher score, then fresher/more recent)
+  const kept: DemandSupplyZone[] = [];
+  const sorted = [...rawZones].sort((a, b) => {
+    const aActive = a.status === 'Invalidated' ? 0 : 1;
+    const bActive = b.status === 'Invalidated' ? 0 : 1;
+    if (aActive !== bActive) return bActive - aActive;
+    if (b.score !== a.score) return b.score - a.score;
+    return b.t1 - a.t1;
+  });
+
+  for (const z of sorted) {
+    const overlaps = kept.some((e) => {
+      if (e.type !== z.type) return false;
+      if ((e.status === 'Invalidated') !== (z.status === 'Invalidated')) return false;
+      const eLow = Math.min(e.distal, e.proximal);
+      const eHigh = Math.max(e.distal, e.proximal);
+      const zLow = Math.min(z.distal, z.proximal);
+      const zHigh = Math.max(z.distal, z.proximal);
+      const overlap = Math.min(eHigh, zHigh) - Math.max(eLow, zLow);
+      const minH = Math.max(0.01, Math.min(eHigh - eLow, zHigh - zLow));
+      return overlap / minH >= 0.45;
+    });
+    if (!overlaps) kept.push(z);
+  }
+
+  // Keep up to 18 active zones + 4 most recent invalidated zones
+  const active = kept.filter((z) => z.status !== 'Invalidated').slice(0, 18);
+  const broken = kept
+    .filter((z) => z.status === 'Invalidated')
+    .sort((a, b) => b.t2 - a.t2)
+    .slice(0, 4);
+
+  return [...active, ...broken].sort((a, b) => b.score - a.score || b.t1 - a.t1);
+}
+
 function istDateKey(unixSec: number): string {
   // IST is UTC+05:30 (+19800s)
   const d = new Date((unixSec + 19800) * 1000);
@@ -373,6 +649,7 @@ export function analyseSmc(candles: Candle[], swingN = 3): SmcRead | null {
   const { events, trend } = detectStructureEvents(candles, swings);
   const obs = detectOrderBlocks(candles, events);
   const fvgs = detectFvgs(candles, atr);
+  const demandSupply = detectDemandSupplyZones(candles, atr, events, swings);
   const lastIdx = candles.length - 1;
   const lastClose = closes[lastIdx];
   const lastAtr = atr[lastIdx] || 1;
@@ -424,6 +701,7 @@ export function analyseSmc(candles: Candle[], swingN = 3): SmcRead | null {
       obs,
       fvgs,
       vwap,
+      demandSupply,
     },
   };
 }

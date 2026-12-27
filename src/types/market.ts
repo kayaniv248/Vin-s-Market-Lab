@@ -174,6 +174,33 @@ export interface SrZone {
   distAtr: number;
 }
 
+export interface DemandSupplyZone {
+  id: string;
+  type: 'demand' | 'supply';
+  proximal: number; // entry edge (demand: upper edge, supply: lower edge)
+  distal: number;   // invalidation edge (demand: lower edge, supply: upper edge)
+  t1: number;       // origin base candle unix timestamp
+  t2: number;       // latest candle unix timestamp (or invalidation bar)
+  confirmedAt: number;
+  score: number;    // 0-100 deterministic score (normalized if volume unavailable)
+  grade: 'Very Strong' | 'Strong' | 'Moderate' | 'Weak';
+  status: 'Fresh' | 'Tested' | 'Mitigated' | 'Invalidated';
+  retests: number;
+  volumeConfirmed: boolean | null;
+  hasBos: boolean;
+  hasFvg: boolean;
+  hasSweep: boolean;
+  departureAtr: number;
+  widthPct: number;
+  breakdown: {
+    departure: number;
+    volume: number | null;
+    structure: number;
+    freshness: number;
+    fvgOrSweep: number;
+  };
+}
+
 export interface SmcRead {
   bias: 'bullish' | 'bearish' | 'neutral';
   price: number;
@@ -195,6 +222,7 @@ export interface SmcRead {
     obs: SmcZone[];
     fvgs: SmcZone[];
     vwap: { time: number; value: number }[];
+    demandSupply: DemandSupplyZone[];
   };
 }
 
@@ -391,6 +419,7 @@ export type AlertCategory =
   | 'OPTION_OI'
   | 'OPTION_SIGNAL'
   | 'ORB_VWAP'
+  | 'DS_ZONE'
   | 'CUSTOM';
 
 export type AlertInstrumentType = 'EQUITY' | 'INDEX_OPT' | 'STOCK_OPT';
@@ -474,6 +503,8 @@ export interface AlertScannerConfig {
   autoOptionOi: boolean;
   autoOptionSignals: boolean;
   autoOrbVwap: boolean;
+  autoDemandSupply: boolean;
+  demandSupplyMinScore: number;
   preMarketBattlePlan: boolean;
   preMarketBattlePlanTime: string;
   morningTokenCheck: boolean;

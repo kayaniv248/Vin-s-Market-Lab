@@ -639,6 +639,7 @@ export function SettingsView({
     data.alertsConfig.autoOrbVwap,
     data.alertsConfig.autoOptionOi,
     data.alertsConfig.autoSwing,
+    data.alertsConfig.autoDemandSupply,
   ].filter(Boolean).length;
 
   const handleToggleFullLock = async () => {
@@ -1580,6 +1581,11 @@ export function SettingsView({
                     title: 'Swing Lab VCP Triggers, Stops & 3R Targets',
                     desc: 'Daily VCP swing delivery entries and stop/target updates.',
                   },
+                  {
+                    key: 'autoDemandSupply',
+                    title: 'Strong Demand & Supply Zone Stock Suggestions',
+                    desc: 'Flags liquid stocks rejecting high-score Fresh/Tested daily Demand (BUY) or Supply (SELL) zones with ATR stop & 1:1.5 / 1:2.5 R:R targets.',
+                  },
                 ] as const
               ).map((item) => {
                 const enabled = Boolean(data.alertsConfig[item.key]);
@@ -1624,6 +1630,31 @@ export function SettingsView({
                       }`}
                     >
                       ±{t}%
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-3.5">
+                <div>
+                  <div className="text-xs font-bold text-[#141a26]">Demand / Supply Min Zone Score</div>
+                  <p className="mt-0.5 text-[11px] text-[#6b7385]">
+                    Only suggest stock alerts when zone strength meets this score (0–100)
+                  </p>
+                </div>
+                <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
+                  {[60, 65, 70, 75, 80, 85].map((sc) => (
+                    <button
+                      key={sc}
+                      type="button"
+                      onClick={() => updateAlertPrefs({ demandSupplyMinScore: sc })}
+                      className={`min-h-[36px] rounded px-2.5 font-mono text-xs font-semibold tabular-nums whitespace-nowrap shrink-0 ${
+                        (data.alertsConfig.demandSupplyMinScore ?? 70) === sc
+                          ? 'bg-[#141a26] text-white'
+                          : 'text-[#525b6e] hover:text-[#141a26]'
+                      }`}
+                    >
+                      {sc}+
                     </button>
                   ))}
                 </div>

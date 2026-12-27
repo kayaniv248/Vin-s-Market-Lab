@@ -14,8 +14,9 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { Bell, Calculator, ExternalLink, X } from 'lucide-react';
-import type { AlertSide, BrokerId, ChartResponse, ResearchNoteResponse } from '../types/market';
+import type { AlertSide, BrokerId, ChartResponse, DemandSupplyZone, ResearchNoteResponse } from '../types/market';
 import { authFetch } from '../utils/auth';
+import { DemandSupplyZonesPrimitive } from '../utils/dsZonesPrimitive';
 import { brokerDisplayName, fmtAgo, fmtInr, fmtNum, fmtPct, moveTone, safeHref } from '../utils/format';
 import { RiskCalculator } from './RiskCalculator';
 
@@ -64,11 +65,13 @@ export function StockDetailModal({
 
   const [layers, setLayers] = useState({
     structure: true,
-    ob: true,
-    fvg: true,
+    dsZones: true,
+    ob: false,
+    fvg: false,
     vwap: true,
     swing: true,
   });
+  const [zoneFilter, setZoneFilter] = useState<'all' | 'strong' | 'fresh' | 'demand' | 'supply'>('strong');
 
   const [chartData, setChartData] = useState<ChartResponse | null>(null);
   const [chartLoading, setChartLoading] = useState(true);
@@ -88,6 +91,8 @@ export function StockDetailModal({
   const chartInstanceRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const dsPrimitiveRef = useRef<DemandSupplyZonesPrimitive | null>(null);
+  const filteredZonesRef = useRef<DemandSupplyZone[]>([]);
   const lastCandleTimeRef = useRef<number>(0);
 
   // Sync timeframe when switching symbol
@@ -209,6 +214,25 @@ export function StockDetailModal({
       }))
     );
     lastCandleTimeRef.current = chartData.candles[chartData.candles.length - 1]?.time || 0;
+
+    // Demand & Supply Zone translucent rectangles (ISeriesPrimitive)
+    const allDsZones = chartData.smc?.chart.demandSupply || [];
+    const filteredDsZones = allDsZones.filter((z) => {
+      if (zoneFilter === 'all') return z.status !== 'Invalidated';
+      if (zoneFilter === 'strong') return z.status !== 'Invalidated' && z.score >= 70;
+      if (zoneFilter === 'fresh') return z.status === 'Fresh';
+      if (zoneFilter === 'demand') return z.status !== 'Invalidated' && z.type === 'demand';
+      if (zoneFilter === 'supply') return z.status !== 'Invalidated' && z.type === 'supply';
+      return true;
+    });
+    filteredZonesRef.current = filteredDsZones;
+    if (layers.dsZones && filteredDsZones.length > 0) {
+      const primitive = new DemandSupplyZonesPrimitive(filteredDsZones, lastCandleTimeRef.current);
+      candleSeries.attachPrimitive(primitive);
+      dsPrimitiveRef.current = primitive;
+    } else {
+      dsPrimitiveRef.current = null;
+    }
 
     // Volume histogram on bottom 18%
     const volSeries = chart.addSeries(HistogramSeries, {
@@ -365,6 +389,14 @@ export function StockDetailModal({
 
     return () => {
       ro.disconnect();
+      if (dsPrimitiveRef.current && candleSeriesRef.current) {
+        try {
+          candleSeriesRef.current.detachPrimitive(dsPrimitiveRef.current);
+        } catch {
+          // ignore if series disposed
+        }
+      }
+      dsPrimitiveRef.current = null;
       candleSeriesRef.current = null;
       volSeriesRef.current = null;
       if (chartInstanceRef.current) {
@@ -372,7 +404,7 @@ export function StockDetailModal({
         chartInstanceRef.current = null;
       }
     };
-  }, [chartData, layers, tf]);
+  }, [chartData, layers, tf, zoneFilter]);
 
   // Real-time live candle & LTP updater (3s when real-time broker is active, 8s on Yahoo)
   useEffect(() => {
@@ -398,6 +430,9 @@ export function StockDetailModal({
               low: c.low,
               close: c.close,
             });
+            if (dsPrimitiveRef.current) {
+              dsPrimitiveRef.current.setZones(filteredZonesRef.current, c.time);
+            }
             if (volSeriesRef.current && c.volume > 0) {
               volSeriesRef.current.update({
                 time: c.time as UTCTimestamp,
@@ -585,6 +620,7 @@ export function StockDetailModal({
               {/* Layer Toggle Buttons */}
               <div className="flex flex-wrap items-center gap-1.5">
                 {([
+                  ['dsZones', 'D&S Zones'],
                   ['structure', 'BOS / CHoCH'],
                   ['ob', 'Order Blocks'],
                   ['fvg', 'FVG'],
@@ -605,6 +641,45 @@ export function StockDetailModal({
                 ))}
               </div>
             </div>
+
+            {/* Demand & Supply Zone Filter Strip */}
+            {layers.dsZones && chartData?.smc?.chart.demandSupply && (
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="mr-1 font-semibold text-[#525b6e]">Zones:</span>
+                  {([
+                    ['strong', 'Strong (70+)'],
+                    ['all', 'All Active'],
+                    ['fresh', 'Fresh'],
+                    ['demand', 'Demand Only'],
+                    ['supply', 'Supply Only'],
+                  ] as const).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setZoneFilter(key)}
+                      className={`min-h-[28px] rounded border px-2 font-semibold whitespace-nowrap transition-colors ${
+                        zoneFilter === key
+                          ? 'border-[#141a26] bg-[#141a26] text-white'
+                          : 'border-[#d9dee6] bg-[#f8f9fb] text-[#525b6e] hover:text-[#141a26]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-3 font-mono text-[#6b7385]">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="inline-block h-2.5 w-2.5 rounded-xs border border-[#1b8a4b]/70 bg-[#1b8a4b]/20" />
+                    Demand ({chartData.smc.chart.demandSupply.filter((z) => z.status !== 'Invalidated' && z.type === 'demand').length})
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="inline-block h-2.5 w-2.5 rounded-xs border border-[#dc3f54]/70 bg-[#dc3f54]/20" />
+                    Supply ({chartData.smc.chart.demandSupply.filter((z) => z.status !== 'Invalidated' && z.type === 'supply').length})
+                  </span>
+                </div>
+              </div>
+            )}
 
             {/* Chart Viewport */}
             <div className="relative mt-3 h-[340px] w-full sm:h-[420px]">
@@ -731,6 +806,70 @@ export function StockDetailModal({
                     </div>
                   ))}
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* Active Demand & Supply Zones Detail Card */}
+          {smc?.chart.demandSupply && smc.chart.demandSupply.length > 0 && (
+            <div className="rounded-lg border border-[#d9dee6] bg-white p-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[#eef1f5] pb-2">
+                <h3 className="font-display text-lg font-bold text-[#141a26]">Demand &amp; Supply Zones ({tf.toUpperCase()})</h3>
+                <span className="text-[11px] text-[#6b7385]">
+                  Scored 0–100 on departure, BOS/CHoCH, freshness, volume &amp; FVG/sweep · Wick touches do not invalidate
+                </span>
+              </div>
+              <div className="mt-2.5 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[#eef1f5] text-[10.5px] font-semibold uppercase text-[#6b7385]">
+                      <th className="py-1.5 pr-3">Zone</th>
+                      <th className="py-1.5 pr-3 text-right">Range (₹)</th>
+                      <th className="py-1.5 pr-3 text-right">Score</th>
+                      <th className="py-1.5 pr-3">Status</th>
+                      <th className="py-1.5 pr-3">Confluence</th>
+                      <th className="py-1.5 text-right">Move</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#f1f3f7] font-mono tabular-nums">
+                    {smc.chart.demandSupply
+                      .filter((z) => z.status !== 'Invalidated')
+                      .slice(0, 8)
+                      .map((z) => (
+                        <tr key={z.id}>
+                          <td className="py-2 pr-3 font-sans font-bold">
+                            <span className={z.type === 'demand' ? 'text-[#1b8a4b]' : 'text-[#c93348]'}>
+                              {z.type === 'demand' ? 'DEMAND' : 'SUPPLY'}
+                            </span>
+                          </td>
+                          <td className="py-2 pr-3 text-right font-semibold text-[#141a26] whitespace-nowrap">
+                            {fmtInr(Math.min(z.distal, z.proximal))} – {fmtInr(Math.max(z.distal, z.proximal))}
+                          </td>
+                          <td className="py-2 pr-3 text-right whitespace-nowrap">
+                            <strong className={z.score >= 85 ? 'text-[#1b8a4b]' : z.score >= 70 ? 'text-[#1d4ed8]' : 'text-[#525b6e]'}>
+                              {z.score}
+                            </strong>
+                            <span className="ml-1 font-sans text-[10.5px] text-[#6b7385]">{z.grade}</span>
+                          </td>
+                          <td className="py-2 pr-3 font-sans text-[11px] whitespace-nowrap text-[#3d4556]">
+                            {z.status}
+                            {z.retests > 0 ? ` (${z.retests}×)` : ''}
+                          </td>
+                          <td className="py-2 pr-3 font-sans text-[10.5px] text-[#525b6e]">
+                            {[
+                              z.hasBos ? 'BOS' : null,
+                              z.hasFvg ? 'FVG' : null,
+                              z.hasSweep ? 'Sweep' : null,
+                              z.volumeConfirmed === true ? 'Vol+' : z.volumeConfirmed === null ? 'No Vol' : null,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ') || 'Base'}
+                          </td>
+                          <td className="py-2 text-right text-[#141a26] whitespace-nowrap">{z.departureAtr}× ATR</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}

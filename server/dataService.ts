@@ -45,8 +45,17 @@ interface CacheEntry<T> {
   data: T;
 }
 
+const MAX_CACHE_ENTRIES = 600;
+const MAX_CACHE_AGE_MS = 24 * 60 * 60 * 1000;
 const cache = new Map<string, CacheEntry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, entry] of cache.entries()) {
+    if (now - entry.ts > MAX_CACHE_AGE_MS) cache.delete(k);
+  }
+}, 10 * 60 * 1000).unref();
 
 export function clearMarketQuoteCaches() {
   for (const k of cache.keys()) {
@@ -63,6 +72,12 @@ function getCached<T>(key: string, ttlMs: number): T | null {
 }
 
 function setCached<T>(key: string, data: T): T {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
   cache.set(key, { ts: Date.now(), data });
   return data;
 }

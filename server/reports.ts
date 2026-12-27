@@ -141,7 +141,12 @@ function escXml(s: unknown): string {
 }
 
 function csvCell(v: unknown): string {
-  const s = String(v ?? '').replace(/\r?\n/g, ' ');
+  let s = String(v ?? '').replace(/\r?\n/g, ' ');
+  // Guard against spreadsheet formula execution without altering numeric values (e.g. -1250.50)
+  const isNumericLiteral = typeof v === 'number' || /^[-+]?\d+(\.\d+)?%?$/.test(s.trim());
+  if (!isNumericLiteral && /^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
   if (s.includes(',') || s.includes('"') || s.includes('\n')) {
     return `"${s.replace(/"/g, '""')}"`;
   }

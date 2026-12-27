@@ -17,6 +17,7 @@ import { fetchCandles, getMarketStatus, getSmartMoneySnapshot, getSwingLabSummar
 import { getOptionChain } from './options.ts';
 import { FALLBACK_FNO_LOTS, getOptionBuySellSignals } from './optionSignals.ts';
 import { getOrbBreakoutScan } from './orb.ts';
+import { calcAtr, detectDemandSupplyZones } from './smc.ts';
 import {
   clearAlertJournal,
   flushPendingJournalDbWrites,
@@ -82,6 +83,8 @@ const config: AlertScannerConfig = {
   autoOptionOi: true,
   autoOptionSignals: true,
   autoOrbVwap: true,
+  autoDemandSupply: true,
+  demandSupplyMinScore: 70,
   preMarketBattlePlan: true,
   preMarketBattlePlanTime: '08:55',
   morningTokenCheck: true,
@@ -98,6 +101,13 @@ const config: AlertScannerConfig = {
 };
 
 const lastOptionPcr = new Map<string, number>();
+let lastDsZoneScanAt = 0;
+const DS_ZONE_SCAN_INTERVAL_MS = 5 * 60 * 1000; // Re-evaluate daily D&S zones every 5 min during market hours
+const DS_ZONE_MEMO_TTL_MS = 30 * 60 * 1000;
+const dsZoneMemo = new Map<
+  string,
+  { ts: number; lastBarTime: number; lastBarClose: number; lastAtr: number; zones: ReturnType<typeof detectDemandSupplyZones> }
+>();
 
 const rules: CustomAlertRule[] = [];
 const alerts: TriggeredAlert[] = getJournalAlerts().slice(0, MAX_ALERTS);
@@ -1621,6 +1631,192 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
         // Tolerate transient option scanner errors
       }
     }
+
+    // 7. Evaluate Strong Demand & Supply Zone Stock Suggestions (daily zones + live rejection confirmation)
+    if (config.autoDemandSupply) {
+      const nowMs = Date.now();
+      const shouldRunDs = Boolean(options?.manual) || nowMs - lastDsZoneScanAt >= DS_ZONE_SCAN_INTERVAL_MS;
+      if (shouldRunDs) {
+        lastDsZoneScanAt = nowMs;
+        const minScore = Math.max(55, Math.min(95, Number(config.demandSupplyMinScore) || 70));
+        // Prioritize liquid universe stocks (limit concurrency to avoid burst rate limits)
+        const dsUniverse = sm.stocks.filter((st) => st.ltp > 0).slice(0, 40);
+        const batchSize = 6;
+        let dsAlertsEmitted = 0;
+        const maxDsPerScan = 12;
+
+        for (let b = 0; b < dsUniverse.length && dsAlertsEmitted < maxDsPerScan; b += batchSize) {
+          const slice = dsUniverse.slice(b, b + batchSize);
+          const results = await Promise.all(
+            slice.map(async (st) => {
+              try {
+                const { candles } = await fetchCandles(st.sym, '1d');
+                if (candles.length < 30) return null;
+                const lastBar = candles[candles.length - 1];
+                const nowTs = Date.now();
+                const cachedZone = dsZoneMemo.get(st.sym);
+                if (
+                  cachedZone &&
+                  nowTs - cachedZone.ts < DS_ZONE_MEMO_TTL_MS &&
+                  cachedZone.lastBarTime === lastBar.time &&
+                  cachedZone.lastBarClose === lastBar.close
+                ) {
+                  return { st, lastAtr: cachedZone.lastAtr, zones: cachedZone.zones };
+                }
+                const atrArr = calcAtr(candles, 14);
+                const lastAtr = atrArr[atrArr.length - 1] || st.ltp * 0.015;
+                const zones = detectDemandSupplyZones(candles, atrArr);
+                if (dsZoneMemo.size >= 150) {
+                  const oldestKey = dsZoneMemo.keys().next().value;
+                  if (oldestKey) dsZoneMemo.delete(oldestKey);
+                }
+                dsZoneMemo.set(st.sym, {
+                  ts: nowTs,
+                  lastBarTime: lastBar.time,
+                  lastBarClose: lastBar.close,
+                  lastAtr,
+                  zones,
+                });
+                return { st, lastAtr, zones };
+              } catch {
+                return null;
+              }
+            })
+          );
+
+          for (const res of results) {
+            if (!res || dsAlertsEmitted >= maxDsPerScan) continue;
+            const { st, lastAtr, zones } = res;
+            const q = st;
+
+            // Check strongest qualifying Demand zone (BUY rejection confirmation)
+            const demandHit = zones
+              .filter(
+                (z) =>
+                  z.type === 'demand' &&
+                  (z.status === 'Fresh' || z.status === 'Tested') &&
+                  z.score >= minScore &&
+                  q.ltp >= z.distal &&
+                  (q.ltp <= z.proximal * 1.015 || (q.low > 0 && q.low <= z.proximal && q.low >= z.distal * 0.995 && q.ltp <= z.proximal * 1.02))
+              )
+              .sort((a, b) => b.score - a.score)[0];
+
+            if (demandHit && (q.fromOpen >= 0.2 || q.ltp >= q.open)) {
+              const anchor = await getAnchor(q.sym);
+              const entry = anchor?.price ?? q.ltp;
+              const sl = Math.round((demandHit.distal - lastAtr * 0.25) * 100) / 100;
+              const risk = entry - sl;
+              if (risk > 0 && risk / entry <= 0.07) {
+                const tags = [
+                  demandHit.status,
+                  demandHit.hasBos ? 'BOS' : null,
+                  demandHit.hasFvg ? 'FVG' : null,
+                  demandHit.hasSweep ? 'Sweep' : null,
+                  demandHit.volumeConfirmed ? 'Vol' : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+                const t1 = Math.round((entry + risk * 1.5) * 100) / 100;
+                const t2 = Math.round((entry + risk * 2.5) * 100) / 100;
+                const created = await emitAlert(
+                  `dszone:BUY:${q.sym}`,
+                  {
+                    sym: q.sym,
+                    name: q.name,
+                    sector: q.sector,
+                    side: 'BUY',
+                    category: 'DS_ZONE',
+                    title: `Strong Demand Zone (${demandHit.score}/100 · ${demandHit.grade})`,
+                    detail: `Zone ₹${demandHit.distal.toFixed(2)}–₹${demandHit.proximal.toFixed(2)} · ${tags} · R:R 1:1.5 / 1:2.5`,
+                    ltp: entry,
+                    pct: q.pct,
+                    fromOpen: q.fromOpen,
+                    source: sm.source,
+                    instrumentType: 'EQUITY',
+                    contractLabel: q.sym,
+                    entryPrice: entry,
+                    stopLoss: sl,
+                    target1: t1,
+                    target2: t2,
+                    lotSize: resolveLot(q.sym, entry),
+                  },
+                  Boolean(options?.manual),
+                  shouldThrottleLiveTg,
+                  anchor?.timeIso
+                );
+                if (created) {
+                  trackCreated(created);
+                  dsAlertsEmitted++;
+                }
+                continue;
+              }
+            }
+
+            // Check strongest qualifying Supply zone (SELL rejection confirmation)
+            const supplyHit = zones
+              .filter(
+                (z) =>
+                  z.type === 'supply' &&
+                  (z.status === 'Fresh' || z.status === 'Tested') &&
+                  z.score >= minScore &&
+                  q.ltp <= z.distal &&
+                  (q.ltp >= z.proximal * 0.985 || (q.high > 0 && q.high >= z.proximal && q.high <= z.distal * 1.005 && q.ltp >= z.proximal * 0.98))
+              )
+              .sort((a, b) => b.score - a.score)[0];
+
+            if (supplyHit && (q.fromOpen <= -0.2 || q.ltp <= q.open)) {
+              const anchor = await getAnchor(q.sym);
+              const entry = anchor?.price ?? q.ltp;
+              const sl = Math.round((supplyHit.distal + lastAtr * 0.25) * 100) / 100;
+              const risk = sl - entry;
+              if (risk > 0 && risk / entry <= 0.07) {
+                const tags = [
+                  supplyHit.status,
+                  supplyHit.hasBos ? 'BOS' : null,
+                  supplyHit.hasFvg ? 'FVG' : null,
+                  supplyHit.hasSweep ? 'Sweep' : null,
+                  supplyHit.volumeConfirmed ? 'Vol' : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+                const t1 = Math.round((entry - risk * 1.5) * 100) / 100;
+                const t2 = Math.round((entry - risk * 2.5) * 100) / 100;
+                const created = await emitAlert(
+                  `dszone:SELL:${q.sym}`,
+                  {
+                    sym: q.sym,
+                    name: q.name,
+                    sector: q.sector,
+                    side: 'SELL',
+                    category: 'DS_ZONE',
+                    title: `Strong Supply Zone (${supplyHit.score}/100 · ${supplyHit.grade})`,
+                    detail: `Zone ₹${supplyHit.proximal.toFixed(2)}–₹${supplyHit.distal.toFixed(2)} · ${tags} · R:R 1:1.5 / 1:2.5`,
+                    ltp: entry,
+                    pct: q.pct,
+                    fromOpen: q.fromOpen,
+                    source: sm.source,
+                    instrumentType: 'EQUITY',
+                    contractLabel: q.sym,
+                    entryPrice: entry,
+                    stopLoss: sl,
+                    target1: t1,
+                    target2: t2,
+                    lotSize: resolveLot(q.sym, entry),
+                  },
+                  Boolean(options?.manual),
+                  shouldThrottleLiveTg,
+                  anchor?.timeIso
+                );
+                if (created) {
+                  trackCreated(created);
+                  dsAlertsEmitted++;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   } finally {
     scanInProgress = false;
   }
@@ -1675,7 +1871,11 @@ export function startAlertScanner() {
   startOutcomeTrackerScheduler(
     () => alerts,
     () => ({ telegramEnabled: config.telegramEnabled }),
-    (html) => enqueueTelegramAlertMessage(html)
+    (html) =>
+      enqueueTelegramAlertMessage(html, undefined, {
+        category: 'EXIT_SL_T1_T2',
+        title: 'Trade Exit Alert (SL / T1 / T2)',
+      })
   );
 
   // Run one immediate scan shortly after boot if the market is currently open
@@ -1753,7 +1953,11 @@ export async function runBackgroundCronTick(): Promise<{
     const trackRes = await runDueOutcomeTracker(
       alerts,
       { telegramEnabled: config.telegramEnabled },
-      (html) => enqueueTelegramAlertMessage(html)
+      (html) =>
+        enqueueTelegramAlertMessage(html, undefined, {
+          category: 'EXIT_SL_T1_T2',
+          title: 'Trade Exit Alert (SL / T1 / T2)',
+        })
     ).catch(() => ({ checkedCount: 0, notifiedCount: 0 }));
 
     const pmFired = await runDuePostMarketSchedule(
@@ -1870,6 +2074,10 @@ export function updateAlertConfig(patch: Partial<AlertScannerConfig>): AlertScan
   if (typeof patch.autoOptionOi === 'boolean') config.autoOptionOi = patch.autoOptionOi;
   if (typeof patch.autoOptionSignals === 'boolean') config.autoOptionSignals = patch.autoOptionSignals;
   if (typeof patch.autoOrbVwap === 'boolean') config.autoOrbVwap = patch.autoOrbVwap;
+  if (typeof patch.autoDemandSupply === 'boolean') config.autoDemandSupply = patch.autoDemandSupply;
+  if (typeof patch.demandSupplyMinScore === 'number' && Number.isFinite(patch.demandSupplyMinScore)) {
+    config.demandSupplyMinScore = Math.max(55, Math.min(95, Math.round(patch.demandSupplyMinScore)));
+  }
   if (typeof patch.preMarketBattlePlan === 'boolean') config.preMarketBattlePlan = patch.preMarketBattlePlan;
   if (typeof patch.preMarketBattlePlanTime === 'string') {
     config.preMarketBattlePlanTime = sanitizeHhMm(patch.preMarketBattlePlanTime, config.preMarketBattlePlanTime);

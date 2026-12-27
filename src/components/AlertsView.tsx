@@ -34,7 +34,7 @@ export function AlertsView({
 }: AlertsViewProps) {
   const [viewMode, setViewMode] = useState<'live' | 'postmarket' | 'reports'>('live');
   const [dayFilter, setDayFilter] = useState<'today' | 'all'>('today');
-  const [filterSide, setFilterSide] = useState<'ALL' | 'BUY' | 'SELL' | 'OPTIONS'>('ALL');
+  const [filterSide, setFilterSide] = useState<'ALL' | 'BUY' | 'SELL' | 'OPTIONS' | 'ZONES'>('ALL');
   const [symInput, setSymInput] = useState('');
   const [side, setSide] = useState<AlertSide>('BUY');
   const [condition, setCondition] = useState<AlertCondition>('ABOVE');
@@ -114,6 +114,9 @@ export function AlertsView({
     if (filterSide === 'ALL') return true;
     if (filterSide === 'OPTIONS') {
       return a.category === 'OPTION_SIGNAL' || a.category === 'OPTION_OI' || a.instrumentType === 'INDEX_OPT' || a.instrumentType === 'STOCK_OPT';
+    }
+    if (filterSide === 'ZONES') {
+      return a.category === 'DS_ZONE';
     }
     return a.side === filterSide;
   });
@@ -351,7 +354,7 @@ export function AlertsView({
             </div>
 
             <div className="flex max-w-full items-center overflow-x-auto no-scrollbar rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
-              {(['ALL', 'BUY', 'SELL', 'OPTIONS'] as const).map((f) => (
+              {(['ALL', 'BUY', 'SELL', 'OPTIONS', 'ZONES'] as const).map((f) => (
                 <button
                   key={f}
                   onClick={() => setFilterSide(f)}
@@ -396,7 +399,7 @@ export function AlertsView({
             {visibleAlerts.map((a) => (
               <button
                 key={a.id}
-                onClick={() => onSelectSymbol(a.sym, '5m')}
+                onClick={() => onSelectSymbol(a.sym, a.category === 'DS_ZONE' || a.category === 'SWING_VCP' ? '1d' : '5m')}
                 className="flex w-full flex-wrap items-center justify-between gap-3 py-3 text-left transition-colors hover:bg-[#f4f7fc]"
               >
                 <div className="min-w-0 flex-1">
@@ -405,6 +408,11 @@ export function AlertsView({
                       {a.side}
                     </span>
                     <span className="font-bold text-[#141a26]">{a.contractLabel || a.sym}</span>
+                    {a.category === 'DS_ZONE' && (
+                      <span className="font-mono text-[10.5px] font-semibold text-[#1d4ed8]">
+                        · D&amp;S Zone
+                      </span>
+                    )}
                     {(a.instrumentType === 'INDEX_OPT' || a.instrumentType === 'STOCK_OPT') && (
                       <span className="font-mono text-[10.5px] font-semibold text-[#525b6e]">
                         · {a.instrumentType === 'INDEX_OPT' ? 'Index Opt' : 'Stock Opt'}

@@ -896,6 +896,8 @@ async function startServer() {
       autoOptionOi: typeof body.autoOptionOi === 'boolean' ? body.autoOptionOi : undefined,
       autoOptionSignals: typeof body.autoOptionSignals === 'boolean' ? body.autoOptionSignals : undefined,
       autoOrbVwap: typeof body.autoOrbVwap === 'boolean' ? body.autoOrbVwap : undefined,
+      autoDemandSupply: typeof body.autoDemandSupply === 'boolean' ? body.autoDemandSupply : undefined,
+      demandSupplyMinScore: typeof body.demandSupplyMinScore === 'number' ? body.demandSupplyMinScore : undefined,
       preMarketBattlePlan: typeof body.preMarketBattlePlan === 'boolean' ? body.preMarketBattlePlan : undefined,
       preMarketBattlePlanTime: typeof body.preMarketBattlePlanTime === 'string' ? body.preMarketBattlePlanTime : undefined,
       morningTokenCheck: typeof body.morningTokenCheck === 'boolean' ? body.morningTokenCheck : undefined,

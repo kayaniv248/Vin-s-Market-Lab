@@ -350,6 +350,7 @@ function categoryBucketLabel(inst: AlertInstrumentType, cat: AlertCategory): { k
   if (inst === 'STOCK_OPT') return { key: 'STOCK_OPT', label: 'Stock Options' };
   if (cat === 'ORB_VWAP') return { key: 'ORB_VWAP', label: '15m ORB / VWAP' };
   if (cat === 'SWING_VCP') return { key: 'SWING_VCP', label: 'Swing VCP' };
+  if (cat === 'DS_ZONE') return { key: 'DS_ZONE', label: 'Demand / Supply' };
   if (cat === 'OPTION_OI') return { key: 'OPTION_OI', label: 'Option OI Shift' };
   if (cat === 'CUSTOM') return { key: 'CUSTOM', label: 'Custom Rules' };
   return { key: 'MOMENTUM', label: 'Equity Momentum' };

@@ -20,8 +20,17 @@ interface CacheEntry<T> {
   data: T;
 }
 
+const MAX_PULSE_CACHE_ENTRIES = 120;
+const MAX_PULSE_CACHE_AGE_MS = 6 * 60 * 60 * 1000;
 const cache = new Map<string, CacheEntry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, entry] of cache.entries()) {
+    if (now - entry.ts > MAX_PULSE_CACHE_AGE_MS) cache.delete(k);
+  }
+}, 10 * 60 * 1000).unref();
 
 async function cached<T>(key: string, ttlMs: number, fn: () => Promise<T>): Promise<T> {
   const hit = cache.get(key) as CacheEntry<T> | undefined;
@@ -30,6 +39,11 @@ async function cached<T>(key: string, ttlMs: number, fn: () => Promise<T>): Prom
   if (running) return running;
   const p = fn()
     .then((data) => {
+      if (cache.has(key)) cache.delete(key);
+      else if (cache.size >= MAX_PULSE_CACHE_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
       cache.set(key, { ts: Date.now(), data });
       inflight.delete(key);
       return data;

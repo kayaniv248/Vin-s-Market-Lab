@@ -679,7 +679,9 @@ export function PostMarketAnalysisPanel({
                                         ? 'ORB/VWAP'
                                         : t.category === 'SWING_VCP'
                                           ? 'Swing VCP'
-                                          : 'Equity'}{' '}
+                                          : t.category === 'DS_ZONE'
+                                            ? 'D&S Zone'
+                                            : 'Equity'}{' '}
                                   · Lot {t.lotSize}
                                 </div>
                               </td>
