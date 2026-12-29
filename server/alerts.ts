@@ -60,6 +60,7 @@ import {
   getAppSettings,
   getPersistedAlertOverrides,
   getTelegramRecipients,
+  hydrateSettingsFromDb,
   normalizeTelegramChatId,
   recordRecipientDeliveryStatus,
   savePersistedAlertConfig,
@@ -122,6 +123,7 @@ export async function ensureAlertsHydrated(): Promise<void> {
   alertsHydratePromise = (async () => {
     try {
       await hydrateJournalFromDb();
+      await hydrateSettingsFromDb();
       const fromJournal = getJournalAlerts();
       if (fromJournal.length > 0) {
         const merged = new Map<string, TriggeredAlert>();

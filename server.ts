@@ -25,7 +25,9 @@ import {
   addTelegramRecipient,
   buildBrokerCatalog,
   deleteTelegramRecipient,
+  flushSettingsDbWrites,
   getAppSettings,
+  hydrateSettingsFromDb,
   normalizeTelegramChatId,
   resolveEffectiveBroker,
   updateAppSettings,
@@ -406,11 +408,13 @@ async function startServer() {
   });
 
   // Settings: Broker API & Telegram API configuration (admin protected, never exposes raw secrets)
-  app.get('/api/settings', requireAdmin, (_req, res) => {
+  app.get('/api/settings', requireAdmin, async (_req, res) => {
+    await hydrateSettingsFromDb();
     res.json(buildSettingsState());
   });
 
-  app.patch('/api/settings', requireAdmin, (req, res) => {
+  app.patch('/api/settings', requireAdmin, async (req, res) => {
+    await hydrateSettingsFromDb();
     const body = req.body || {};
     const prevBroker = getAppSettings().activeBroker;
 
@@ -438,6 +442,7 @@ async function startServer() {
       fallbackToYahoo: typeof body.fallbackToYahoo === 'boolean' ? body.fallbackToYahoo : undefined,
       quoteRefreshSec: nextRefresh,
     });
+    await flushSettingsDbWrites();
 
     if (nextBroker && nextBroker !== prevBroker) {
       clearMarketQuoteCaches();
@@ -518,6 +523,7 @@ async function startServer() {
   });
 
   app.post('/api/settings/telegram/recipients', requireAdmin, actionLimiter, async (req, res) => {
+    await hydrateSettingsFromDb();
     const body = req.body || {};
     const verified = await verifyTelegramChatTarget(String(body.chatId || ''));
     if (!verified.ok) {
@@ -539,6 +545,7 @@ async function startServer() {
     if (!added.ok) {
       return res.status(400).json({ error: added.error });
     }
+    await flushSettingsDbWrites();
     res.setHeader('Cache-Control', 'no-store');
     res.status(201).json({
       ok: true,
@@ -548,7 +555,8 @@ async function startServer() {
     });
   });
 
-  app.patch('/api/settings/telegram/recipients/:id', requireAdmin, (req, res) => {
+  app.patch('/api/settings/telegram/recipients/:id', requireAdmin, async (req, res) => {
+    await hydrateSettingsFromDb();
     const id = String(req.params.id || '').slice(0, 64);
     const body = req.body || {};
     const updated = updateTelegramRecipient(id, {
@@ -558,6 +566,7 @@ async function startServer() {
     if (!updated) {
       return res.status(404).json({ error: 'Telegram recipient not found' });
     }
+    await flushSettingsDbWrites();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
@@ -567,12 +576,14 @@ async function startServer() {
     });
   });
 
-  app.delete('/api/settings/telegram/recipients/:id', requireAdmin, (req, res) => {
+  app.delete('/api/settings/telegram/recipients/:id', requireAdmin, async (req, res) => {
+    await hydrateSettingsFromDb();
     const id = String(req.params.id || '').slice(0, 64);
     const removed = deleteTelegramRecipient(id);
     if (!removed) {
       return res.status(404).json({ error: 'Telegram recipient not found' });
     }
+    await flushSettingsDbWrites();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
@@ -1217,6 +1228,7 @@ async function startServer() {
     });
   }
 
+  await hydrateSettingsFromDb();
   startAlertScanner();
 
   httpServer.listen(PORT, '0.0.0.0', () => {

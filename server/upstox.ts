@@ -179,11 +179,12 @@ export async function fetchUpstoxQuotes(symbols: string[]): Promise<Map<string, 
         const ltp = Number(q.last_price ?? 0);
         if (!ltp) continue;
         const ohlc = q.ohlc || {};
+        const netChange = q.net_change != null ? Number(q.net_change) : NaN;
         const rawPrev =
-          ohlc.close != null && Number(ohlc.close) > 0
-            ? Number(ohlc.close)
-            : q.net_change != null
-              ? ltp - Number(q.net_change)
+          Number.isFinite(netChange) && ltp - netChange > 0
+            ? ltp - netChange
+            : ohlc.close != null && Number(ohlc.close) > 0
+              ? Number(ohlc.close)
               : ltp;
         const prev = Number.isFinite(rawPrev) && rawPrev > 0 ? rawPrev : ltp;
         const open = Number(ohlc.open || ltp);

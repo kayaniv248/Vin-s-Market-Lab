@@ -10,6 +10,7 @@ import type {
   BrokerId,
   TelegramRecipient,
 } from '../src/types/market.ts';
+import { dbGetAppState, dbSetAppState } from '../src/db/journal.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.resolve(__dirname, '..', 'data');
@@ -145,12 +146,41 @@ const DEFAULT_SETTINGS: PersistedSettings = {
 };
 
 let loaded = false;
+let dbHydrated = false;
+let dbHydratePromise: Promise<void> | null = null;
+let pendingBrokerWrite: Promise<void> | null = null;
+let pendingRecipientsWrite: Promise<void> | null = null;
+let statusFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+const BROKER_STATE_KEY = 'broker_settings';
+const RECIPIENTS_STATE_KEY = 'telegram_recipients';
+
 let currentSettings: PersistedSettings = {
   broker: { ...DEFAULT_SETTINGS.broker },
 };
 
 function hasEnv(key: string): boolean {
   return String(process.env[key] || '').trim().length > 0;
+}
+
+function sanitizeRecipients(rawList: unknown): TelegramRecipient[] {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .filter((r: any) => r && typeof r.chatId === 'string' && r.chatId.trim())
+    .slice(0, 100)
+    .map((r: any) => ({
+      id: typeof r.id === 'string' && r.id ? r.id : crypto.randomUUID(),
+      chatId: String(r.chatId).trim(),
+      label: String(r.label || r.chatId).trim().slice(0, 60),
+      type:
+        r.type === 'group' || r.type === 'supergroup' || r.type === 'channel'
+          ? r.type
+          : 'private',
+      active: typeof r.active === 'boolean' ? r.active : true,
+      addedAt: typeof r.addedAt === 'string' ? r.addedAt : new Date().toISOString(),
+      lastSentAt: typeof r.lastSentAt === 'string' ? r.lastSentAt : null,
+      lastError: typeof r.lastError === 'string' ? r.lastError : null,
+    }));
 }
 
 function loadSettingsOnce() {
@@ -174,22 +204,7 @@ function loadSettingsOnce() {
         currentSettings.alerts = raw.alerts;
       }
       if (Array.isArray(raw.telegramRecipients)) {
-        currentSettings.telegramRecipients = raw.telegramRecipients
-          .filter((r: any) => r && typeof r.chatId === 'string' && r.chatId.trim())
-          .slice(0, 100)
-          .map((r: any) => ({
-            id: typeof r.id === 'string' && r.id ? r.id : crypto.randomUUID(),
-            chatId: String(r.chatId).trim(),
-            label: String(r.label || r.chatId).trim().slice(0, 60),
-            type:
-              r.type === 'group' || r.type === 'supergroup' || r.type === 'channel'
-                ? r.type
-                : 'private',
-            active: typeof r.active === 'boolean' ? r.active : true,
-            addedAt: typeof r.addedAt === 'string' ? r.addedAt : new Date().toISOString(),
-            lastSentAt: typeof r.lastSentAt === 'string' ? r.lastSentAt : null,
-            lastError: typeof r.lastError === 'string' ? r.lastError : null,
-          }));
+        currentSettings.telegramRecipients = sanitizeRecipients(raw.telegramRecipients);
       }
     }
   } catch {
@@ -206,6 +221,102 @@ function saveSettings() {
   } catch {
     // Non-fatal in read-only runtimes
   }
+}
+
+function queueBrokerDbWrite() {
+  const snapshot: Record<string, unknown> = { ...currentSettings.broker };
+  const p = dbSetAppState(BROKER_STATE_KEY, snapshot)
+    .catch((err) => {
+      console.error('Could not save broker settings to Cloud SQL:', err);
+    })
+    .finally(() => {
+      if (pendingBrokerWrite === p) pendingBrokerWrite = null;
+    });
+  pendingBrokerWrite = p;
+}
+
+function queueRecipientsDbWrite() {
+  if (statusFlushTimer) {
+    clearTimeout(statusFlushTimer);
+    statusFlushTimer = null;
+  }
+  const snapshot: Record<string, unknown> = {
+    list: (currentSettings.telegramRecipients || []).map((r) => ({ ...r })),
+  };
+  const p = dbSetAppState(RECIPIENTS_STATE_KEY, snapshot)
+    .catch((err) => {
+      console.error('Could not save Telegram recipients to Cloud SQL:', err);
+    })
+    .finally(() => {
+      if (pendingRecipientsWrite === p) pendingRecipientsWrite = null;
+    });
+  pendingRecipientsWrite = p;
+}
+
+function scheduleRecipientStatusDbFlush() {
+  if (statusFlushTimer) return;
+  statusFlushTimer = setTimeout(() => {
+    statusFlushTimer = null;
+    queueRecipientsDbWrite();
+  }, 10000);
+  statusFlushTimer.unref?.();
+}
+
+export async function flushSettingsDbWrites(): Promise<void> {
+  await Promise.all([pendingBrokerWrite, pendingRecipientsWrite].filter(Boolean));
+}
+
+export async function hydrateSettingsFromDb(): Promise<void> {
+  loadSettingsOnce();
+  if (dbHydrated) return;
+  if (dbHydratePromise) return dbHydratePromise;
+  dbHydratePromise = (async () => {
+    try {
+      const [dbBroker, dbRecipients] = await Promise.all([
+        dbGetAppState<Partial<AppSettingsConfig>>(BROKER_STATE_KEY),
+        dbGetAppState<{ list?: unknown }>(RECIPIENTS_STATE_KEY),
+      ]);
+
+      let changedLocal = false;
+
+      if (dbBroker && typeof dbBroker === 'object') {
+        if (dbBroker.activeBroker && VALID_BROKERS.includes(dbBroker.activeBroker)) {
+          currentSettings.broker.activeBroker = dbBroker.activeBroker;
+        }
+        if (typeof dbBroker.fallbackToYahoo === 'boolean') {
+          currentSettings.broker.fallbackToYahoo = dbBroker.fallbackToYahoo;
+        }
+        if (dbBroker.quoteRefreshSec === 3 || dbBroker.quoteRefreshSec === 5 || dbBroker.quoteRefreshSec === 10) {
+          currentSettings.broker.quoteRefreshSec = dbBroker.quoteRefreshSec;
+        }
+        changedLocal = true;
+      } else {
+        // Seed DB once from initial defaults/local file
+        await dbSetAppState(BROKER_STATE_KEY, { ...currentSettings.broker });
+      }
+
+      if (dbRecipients && Array.isArray(dbRecipients.list)) {
+        // Cloud SQL is authoritative so removed recipients stay removed across restarts
+        currentSettings.telegramRecipients = sanitizeRecipients(dbRecipients.list);
+        changedLocal = true;
+      } else if ((currentSettings.telegramRecipients || []).length > 0) {
+        // Migrate any existing local recipients into Cloud SQL once
+        await dbSetAppState(RECIPIENTS_STATE_KEY, {
+          list: (currentSettings.telegramRecipients || []).map((r) => ({ ...r })),
+        });
+      }
+
+      if (changedLocal) {
+        saveSettings();
+      }
+      dbHydrated = true;
+    } catch (err) {
+      console.error('Could not hydrate settings from Cloud SQL:', err);
+    } finally {
+      dbHydratePromise = null;
+    }
+  })();
+  return dbHydratePromise;
 }
 
 export function getAppSettings(): AppSettingsConfig {
@@ -225,6 +336,7 @@ export function updateAppSettings(patch: Partial<AppSettingsConfig>): AppSetting
     currentSettings.broker.quoteRefreshSec = patch.quoteRefreshSec;
   }
   saveSettings();
+  queueBrokerDbWrite();
   return { ...currentSettings.broker };
 }
 
@@ -298,6 +410,7 @@ export function addTelegramRecipient(
   };
   currentSettings.telegramRecipients = [...existing, recipient];
   saveSettings();
+  queueRecipientsDbWrite();
   return { ok: true, recipient: { ...recipient } };
 }
 
@@ -321,6 +434,7 @@ export function updateTelegramRecipient(
   next[idx] = item;
   currentSettings.telegramRecipients = next;
   saveSettings();
+  queueRecipientsDbWrite();
   return { ...item };
 }
 
@@ -331,6 +445,7 @@ export function deleteTelegramRecipient(id: string): boolean {
   if (next.length === list.length) return false;
   currentSettings.telegramRecipients = next;
   saveSettings();
+  queueRecipientsDbWrite();
   return true;
 }
 
@@ -350,6 +465,7 @@ export function recordRecipientDeliveryStatus(chatId: string, ok: boolean, error
   next[idx] = nextItem;
   currentSettings.telegramRecipients = next;
   saveSettings();
+  scheduleRecipientStatusDbFlush();
 }
 
 export function isBrokerConfigured(id: BrokerId): boolean {
