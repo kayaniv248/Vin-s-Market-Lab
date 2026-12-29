@@ -37,7 +37,7 @@ function getLatestSessionBars(candles: Candle[]): { sessionDate: string; bars: C
   return { sessionDate: lastDate, bars };
 }
 
-async function fetchSession5mBars(sym: string): Promise<Candle[]> {
+export async function fetchSession5mBars(sym: string): Promise<Candle[]> {
   if (isActiveBrokerRealtime()) {
     const brokerBars = await fetchActiveBrokerIntradayCandles(sym, '5m');
     if (brokerBars && brokerBars.length >= 4) return brokerBars;
@@ -47,8 +47,14 @@ async function fetchSession5mBars(sym: string): Promise<Candle[]> {
   return candles;
 }
 
-function evaluateOrbForStock(st: StockTick, rawCandles: Candle[]): OrbSignalItem | null {
+export function evaluateOrbForStock(
+  st: StockTick,
+  rawCandles: Candle[],
+  options?: { requireTodayIst?: string }
+): OrbSignalItem | null {
   const { sessionDate, bars } = getLatestSessionBars(rawCandles);
+  // During live market/pre-open, never fire ORB signals off yesterday's 5m session bars
+  if (options?.requireTodayIst && sessionDate !== options.requireTodayIst) return null;
   // Need at least 4 five-minute bars (3 bars = first 15m ORB + at least 1 breakout bar after 09:30 IST)
   if (bars.length < 4) return null;
 
@@ -187,6 +193,10 @@ export async function getOrbBreakoutScan(forceRefresh = false): Promise<OrbScanR
     }
     const candidates = [...candMap.values()];
 
+    const marketStatus = getMarketStatus();
+    const todayIst = istDateOfUnix(Math.floor(Date.now() / 1000));
+    const requireTodayIst = marketStatus === 'open' || marketStatus === 'pre-open' ? todayIst : undefined;
+
     const signals: OrbSignalItem[] = [];
     // Fetch 5m session bars in controlled batches of 8
     for (let i = 0; i < candidates.length; i += 8) {
@@ -194,7 +204,7 @@ export async function getOrbBreakoutScan(forceRefresh = false): Promise<OrbScanR
       const settled = await Promise.allSettled(
         batch.map(async (st) => {
           const bars = await fetchSession5mBars(st.sym);
-          return evaluateOrbForStock(st, bars);
+          return evaluateOrbForStock(st, bars, { requireTodayIst });
         })
       );
       for (const r of settled) {

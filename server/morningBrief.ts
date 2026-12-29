@@ -254,6 +254,8 @@ function parseHhMmToMins(raw: string | undefined, fallbackMins: number): { mins:
   return { mins: Number(m[1]) * 60 + Number(m[2]), label: `${m[1]}:${m[2]}` };
 }
 
+let lastGapWatchlistKey = '';
+
 export async function runDueMorningSchedules(
   flags: {
     preMarketBattlePlan: boolean;
@@ -262,10 +264,12 @@ export async function runDueMorningSchedules(
     morningTokenCheckTime: string;
     morningBrief: boolean;
     morningBriefTime: string;
+    autoDemandSupply?: boolean;
     telegramEnabled: boolean;
   },
   sendTelegram: (html: string) => Promise<{ ok: boolean; error?: string }>,
-  sendBattlePlan?: () => Promise<{ ok: boolean; error?: string }>
+  sendBattlePlan?: () => Promise<{ ok: boolean; error?: string }>,
+  sendGapZoneWatchlist?: () => Promise<{ ok: boolean; error?: string }>
 ): Promise<string[]> {
   const triggered: string[] = [];
   const { dateStr, day, mins } = getIstParts();
@@ -298,6 +302,17 @@ export async function runDueMorningSchedules(
     }
   }
 
+  // Pre-Open Gap + Demand/Supply Zone Watchlist (09:10–09:14 IST, watch-only)
+  if (flags.autoDemandSupply !== false && sendGapZoneWatchlist) {
+    const gapTargetMins = 9 * 60 + 10;
+    const runKey = `${dateStr}@09:10`;
+    if (mins >= gapTargetMins && mins <= gapTargetMins + 4 && lastGapWatchlistKey !== runKey) {
+      lastGapWatchlistKey = runKey;
+      triggered.push('gapZoneWatchlist');
+      jobs.push(sendGapZoneWatchlist().then(() => {}).catch(() => {}));
+    }
+  }
+
   // Opening Bell Market Brief (default 09:16 IST, 5-min window)
   if (flags.morningBrief) {
     const target = parseHhMmToMins(flags.morningBriefTime, 9 * 60 + 16);
@@ -324,10 +339,12 @@ export function startMorningScheduler(
     morningTokenCheckTime: string;
     morningBrief: boolean;
     morningBriefTime: string;
+    autoDemandSupply?: boolean;
     telegramEnabled: boolean;
   },
   sendTelegram: (html: string) => Promise<{ ok: boolean; error?: string }>,
-  sendBattlePlan?: () => Promise<{ ok: boolean; error?: string }>
+  sendBattlePlan?: () => Promise<{ ok: boolean; error?: string }>,
+  sendGapZoneWatchlist?: () => Promise<{ ok: boolean; error?: string }>
 ) {
   if (schedulerStarted) return;
   schedulerStarted = true;
@@ -336,6 +353,6 @@ export function startMorningScheduler(
   verifyUpstoxTokenHealth().catch(() => {});
 
   setInterval(() => {
-    runDueMorningSchedules(getFlags(), sendTelegram, sendBattlePlan).catch(() => {});
+    runDueMorningSchedules(getFlags(), sendTelegram, sendBattlePlan, sendGapZoneWatchlist).catch(() => {});
   }, 30000);
 }

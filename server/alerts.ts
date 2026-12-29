@@ -14,9 +14,10 @@ import type {
   TriggeredAlert,
 } from '../src/types/market.ts';
 import { fetchCandles, getMarketStatus, getSmartMoneySnapshot, getSwingLabSummary } from './dataService.ts';
+import { fetchActiveBrokerIntradayCandles, isActiveBrokerRealtime } from './brokers.ts';
 import { getOptionChain } from './options.ts';
 import { buildLevelsAndEconomics, computeDaysToExpiry, FALLBACK_FNO_LOTS, getOptionBuySellSignals } from './optionSignals.ts';
-import { getOrbBreakoutScan } from './orb.ts';
+import { evaluateOrbForStock, fetchSession5mBars, getOrbBreakoutScan } from './orb.ts';
 import { calcAtr, detectDemandSupplyZones } from './smc.ts';
 import {
   clearAlertJournal,
@@ -110,6 +111,250 @@ const dsZoneMemo = new Map<
   string,
   { ts: number; lastBarTime: number; lastBarClose: number; lastAtr: number; zones: ReturnType<typeof detectDemandSupplyZones> }
 >();
+
+interface GapZoneWatchItem {
+  dateStr: string;
+  sym: string;
+  name: string;
+  sector: string;
+  side: AlertSide;
+  setupType: 'GAP_DEMAND_REVERSAL' | 'GAP_SUPPLY_REVERSAL' | 'GAP_GO_UP' | 'GAP_GO_DOWN';
+  setupLabel: string;
+  gapPct: number;
+  preOpenPrice: number;
+  zoneScore: number;
+  zoneProximal: number;
+  zoneDistal: number;
+  lastAtr: number;
+  triggered: boolean;
+}
+
+let gapZoneWatchDate = '';
+let gapZoneWatchlist: GapZoneWatchItem[] = [];
+const EARLY_GAP_ZONE_DAILY_CAP = 3;
+
+async function getCachedDailyDsZones(sym: string, fallbackLtp: number) {
+  const { candles } = await fetchCandles(sym, '1d');
+  if (candles.length < 30) return null;
+  const lastBar = candles[candles.length - 1];
+  const nowTs = Date.now();
+  const cachedZone = dsZoneMemo.get(sym);
+  if (
+    cachedZone &&
+    nowTs - cachedZone.ts < DS_ZONE_MEMO_TTL_MS &&
+    cachedZone.lastBarTime === lastBar.time &&
+    cachedZone.lastBarClose === lastBar.close
+  ) {
+    return { lastAtr: cachedZone.lastAtr, zones: cachedZone.zones };
+  }
+  const atrArr = calcAtr(candles, 14);
+  const lastAtr = atrArr[atrArr.length - 1] || fallbackLtp * 0.015;
+  const zones = detectDemandSupplyZones(candles, atrArr);
+  if (dsZoneMemo.size >= 150) {
+    const oldestKey = dsZoneMemo.keys().next().value;
+    if (oldestKey) dsZoneMemo.delete(oldestKey);
+  }
+  dsZoneMemo.set(sym, {
+    ts: nowTs,
+    lastBarTime: lastBar.time,
+    lastBarClose: lastBar.close,
+    lastAtr,
+    zones,
+  });
+  return { lastAtr, zones };
+}
+
+async function buildAndStoreGapZoneWatchlist(options?: { force?: boolean }): Promise<GapZoneWatchItem[]> {
+  const todayIst = toIstDateStrAlerts(new Date().toISOString());
+  if (!options?.force && gapZoneWatchDate === todayIst && gapZoneWatchlist.length > 0) {
+    return gapZoneWatchlist;
+  }
+
+  const sm = await getSmartMoneySnapshot();
+  const isPreOpenNow = getMarketStatus() === 'pre-open';
+  // During 09:10 pre-open, live ltp is the equilibrium price; after 09:15 open, use today's actual open
+  const candidates = sm.stocks
+    .filter((st) => st.ltp > 0 && st.prev > 0)
+    .map((st) => {
+      const refPrice = isPreOpenNow ? st.ltp : st.open > 0 ? st.open : st.ltp;
+      const gapPct = ((refPrice - st.prev) / st.prev) * 100;
+      return { st, refPrice, gapPct };
+    })
+    .filter((x) => Math.abs(x.gapPct) >= 0.8)
+    .sort((a, b) => Math.abs(b.gapPct) - Math.abs(a.gapPct))
+    .slice(0, 18);
+
+  const built: Array<GapZoneWatchItem & { rankScore: number }> = [];
+  const batchSize = 6;
+  for (let i = 0; i < candidates.length; i += batchSize) {
+    const batch = candidates.slice(i, i + batchSize);
+    const settled = await Promise.all(
+      batch.map(async ({ st, refPrice, gapPct }) => {
+        try {
+          const zRes = await getCachedDailyDsZones(st.sym, refPrice);
+          if (!zRes) return null;
+          const active = zRes.zones.filter(
+            (z) => (z.status === 'Fresh' || z.status === 'Tested') && z.score >= 70
+          );
+          if (!active.length) return null;
+
+          // 1. Gap-down straight into strong Demand Zone (Reversal BUY watch)
+          if (gapPct <= -0.8) {
+            const dem = active
+              .filter((z) => z.type === 'demand' && refPrice >= z.distal * 0.992 && refPrice <= z.proximal * 1.012)
+              .sort((a, b) => b.score - a.score)[0];
+            if (dem) {
+              return {
+                dateStr: todayIst,
+                sym: st.sym,
+                name: st.name,
+                sector: st.sector,
+                side: 'BUY' as AlertSide,
+                setupType: 'GAP_DEMAND_REVERSAL' as const,
+                setupLabel: 'Gap-into-Demand (Watch BUY)',
+                gapPct: Math.round(gapPct * 100) / 100,
+                preOpenPrice: Math.round(refPrice * 100) / 100,
+                zoneScore: dem.score,
+                zoneProximal: dem.proximal,
+                zoneDistal: dem.distal,
+                lastAtr: zRes.lastAtr,
+                triggered: false,
+                rankScore: dem.score + Math.min(20, Math.abs(gapPct) * 4) + 5,
+              };
+            }
+          }
+
+          // 2. Gap-up straight into strong Supply Zone (Reversal SELL watch)
+          if (gapPct >= 0.8) {
+            const sup = active
+              .filter((z) => z.type === 'supply' && refPrice <= z.distal * 1.008 && refPrice >= z.proximal * 0.988)
+              .sort((a, b) => b.score - a.score)[0];
+            if (sup) {
+              return {
+                dateStr: todayIst,
+                sym: st.sym,
+                name: st.name,
+                sector: st.sector,
+                side: 'SELL' as AlertSide,
+                setupType: 'GAP_SUPPLY_REVERSAL' as const,
+                setupLabel: 'Gap-into-Supply (Watch SELL)',
+                gapPct: Math.round(gapPct * 100) / 100,
+                preOpenPrice: Math.round(refPrice * 100) / 100,
+                zoneScore: sup.score,
+                zoneProximal: sup.proximal,
+                zoneDistal: sup.distal,
+                lastAtr: zRes.lastAtr,
+                triggered: false,
+                rankScore: sup.score + Math.min(20, Math.abs(gapPct) * 4) + 5,
+              };
+            }
+          }
+
+          // 3. Gap-and-Go UP (clears overhead supply / strong demand below)
+          if (gapPct >= 1.2) {
+            const overheadSupply = active.find(
+              (z) => z.type === 'supply' && z.proximal >= refPrice && z.proximal <= refPrice * 1.012
+            );
+            const supportBelow = active
+              .filter((z) => z.type === 'demand' && z.proximal <= refPrice)
+              .sort((a, b) => b.score - a.score)[0];
+            if (!overheadSupply && supportBelow) {
+              return {
+                dateStr: todayIst,
+                sym: st.sym,
+                name: st.name,
+                sector: st.sector,
+                side: 'BUY' as AlertSide,
+                setupType: 'GAP_GO_UP' as const,
+                setupLabel: 'Gap-and-Go Up (Watch BUY)',
+                gapPct: Math.round(gapPct * 100) / 100,
+                preOpenPrice: Math.round(refPrice * 100) / 100,
+                zoneScore: supportBelow.score,
+                zoneProximal: supportBelow.proximal,
+                zoneDistal: supportBelow.distal,
+                lastAtr: zRes.lastAtr,
+                triggered: false,
+                rankScore: supportBelow.score + Math.min(20, Math.abs(gapPct) * 4),
+              };
+            }
+          }
+
+          // 4. Gap-and-Go DOWN (clears demand below / strong supply overhead)
+          if (gapPct <= -1.2) {
+            const demandBelow = active.find(
+              (z) => z.type === 'demand' && z.proximal <= refPrice && z.proximal >= refPrice * 0.988
+            );
+            const supplyAbove = active
+              .filter((z) => z.type === 'supply' && z.proximal >= refPrice)
+              .sort((a, b) => b.score - a.score)[0];
+            if (!demandBelow && supplyAbove) {
+              return {
+                dateStr: todayIst,
+                sym: st.sym,
+                name: st.name,
+                sector: st.sector,
+                side: 'SELL' as AlertSide,
+                setupType: 'GAP_GO_DOWN' as const,
+                setupLabel: 'Gap-and-Go Down (Watch SELL)',
+                gapPct: Math.round(gapPct * 100) / 100,
+                preOpenPrice: Math.round(refPrice * 100) / 100,
+                zoneScore: supplyAbove.score,
+                zoneProximal: supplyAbove.proximal,
+                zoneDistal: supplyAbove.distal,
+                lastAtr: zRes.lastAtr,
+                triggered: false,
+                rankScore: supplyAbove.score + Math.min(20, Math.abs(gapPct) * 4),
+              };
+            }
+          }
+
+          return null;
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const item of settled) {
+      if (item) built.push(item);
+    }
+  }
+
+  built.sort((a, b) => b.rankScore - a.rankScore);
+  gapZoneWatchDate = todayIst;
+  gapZoneWatchlist = built.slice(0, 6).map(({ rankScore: _r, ...rest }) => rest);
+  return gapZoneWatchlist;
+}
+
+export async function triggerGapZoneWatchlistTelegram(): Promise<{ ok: boolean; error?: string; count: number }> {
+  const items = await buildAndStoreGapZoneWatchlist({ force: true });
+  if (!items.length) {
+    return { ok: true, count: 0 };
+  }
+  const lines: string[] = [
+    `<b>👀 PRE-OPEN GAP + ZONE WATCHLIST</b>`,
+    `Watch only — wait for 09:20 IST candle confirmation`,
+    '',
+  ];
+  for (const it of items) {
+    const icon = it.side === 'BUY' ? '🟢' : '🔴';
+    const gapSign = it.gapPct >= 0 ? '+' : '';
+    const lo = Math.min(it.zoneDistal, it.zoneProximal).toFixed(2);
+    const hi = Math.max(it.zoneDistal, it.zoneProximal).toFixed(2);
+    lines.push(
+      `${icon} <b>${escapeHtml(it.sym)}</b> (${gapSign}${it.gapPct.toFixed(2)}%) · ₹${fmtInrPrice(it.preOpenPrice)}`,
+      `${it.setupLabel} · Zone ₹${lo}–₹${hi} (${it.zoneScore}/100)`,
+      ''
+    );
+  }
+  lines.push(`Time: ${istTimeLabel(new Date().toISOString())}`);
+  const sent = await sendTelegramText(lines.join('\n').trim(), {
+    logMeta: {
+      category: 'PRE_MARKET_BATTLE_PLAN',
+      title: `Pre-Open Gap + Zone Watchlist (${items.length} stocks)`,
+    },
+  });
+  return { ok: sent.ok, error: sent.error, count: items.length };
+}
 
 const rules: CustomAlertRule[] = [];
 const alerts: TriggeredAlert[] = getJournalAlerts().slice(0, MAX_ALERTS);
@@ -1044,6 +1289,244 @@ export async function sendTelegramDocument(
   };
 }
 
+const RULE_CONFLUENCE_WEIGHT: Partial<Record<AlertCategory, number>> = {
+  DS_ZONE: 2,
+  ORB_VWAP: 2,
+  SWING_VCP: 2,
+  MOMENTUM: 1,
+  OPTION_OI: 1,
+  OPTION_SIGNAL: 1,
+};
+
+const DAILY_LEVEL_CATEGORIES = new Set<AlertCategory>(['DS_ZONE', 'SWING_VCP']);
+const INTRADAY_CONFLUENCE_WINDOW_MS = 60 * 60 * 1000; // 60 min freshness for intraday rules
+const CROSS_CHECK_COOLDOWN_MS = 60 * 1000; // Re-verify still-pending symbols every 60s
+const MAX_CROSS_CHECKS_PER_SCAN = 6;
+
+type ConfluenceGrade = 'A' | 'A+';
+const sentConfluenceTier = new Map<string, ConfluenceGrade>();
+const pendingTgIds = new Set<string>();
+const crossCheckCooldown = new Map<string, number>();
+
+function resolveDirectionalBias(
+  a: Pick<TriggeredAlert, 'side' | 'instrumentType' | 'optionType'>
+): 'BUY' | 'SELL' {
+  const isOpt = a.instrumentType === 'INDEX_OPT' || a.instrumentType === 'STOCK_OPT';
+  if (isOpt && a.optionType) {
+    if (a.optionType === 'CE') return a.side === 'BUY' ? 'BUY' : 'SELL';
+    if (a.optionType === 'PE') return a.side === 'BUY' ? 'SELL' : 'BUY';
+  }
+  return a.side;
+}
+
+function scoreCategorySet(cats: Set<AlertCategory>): number {
+  let total = 0;
+  for (const c of cats) {
+    total += RULE_CONFLUENCE_WEIGHT[c] ?? 0;
+  }
+  return total;
+}
+
+function isWithinConfluenceWindow(a: TriggeredAlert, refTimeMs: number): boolean {
+  if (DAILY_LEVEL_CATEGORIES.has(a.category)) return true;
+  const t = new Date(a.time).getTime();
+  if (!Number.isFinite(t)) return false;
+  return Math.abs(refTimeMs - t) <= INTRADAY_CONFLUENCE_WINDOW_MS;
+}
+
+type ConfluenceResult = {
+  allow: boolean;
+  reason: 'conflict' | 'below_threshold' | 'already_sent_a' | 'already_sent_aplus' | 'confluence_met' | 'upgrade_aplus';
+  score: number;
+  ruleCount: number;
+  grade: ConfluenceGrade;
+  confluenceKey: string;
+  prevTier?: ConfluenceGrade;
+  sameDirCats: Set<AlertCategory>;
+  activeSameDir: TriggeredAlert[];
+};
+
+function evaluateTelegramConfluence(
+  sessionDate: string,
+  sym: string,
+  dir: 'BUY' | 'SELL',
+  refTimeIso?: string
+): ConfluenceResult {
+  const normSym = sym.toUpperCase();
+  const confluenceKey = `${sessionDate}:${normSym}:${dir}`;
+  const refTimeMs = refTimeIso ? new Date(refTimeIso).getTime() : Date.now();
+
+  const allTodaySym = alerts.filter(
+    (a) =>
+      !a.isExitAlert &&
+      a.category !== 'CUSTOM' &&
+      (a.sessionDate || toIstDateStrAlerts(a.time)) === sessionDate &&
+      (a.sym || '').toUpperCase() === normSym
+  );
+
+  // Only pair rules within hybrid freshness window (daily levels stay valid full session; intraday rules within 60 min)
+  const matching = allTodaySym.filter((a) => isWithinConfluenceWindow(a, refTimeMs));
+
+  const buyCats = new Set<AlertCategory>();
+  const sellCats = new Set<AlertCategory>();
+  for (const a of matching) {
+    const bias = resolveDirectionalBias(a);
+    if (bias === 'BUY') buyCats.add(a.category);
+    else sellCats.add(a.category);
+  }
+
+  const sameCats = dir === 'BUY' ? buyCats : sellCats;
+  const activeSameDir = matching.filter((a) => resolveDirectionalBias(a) === dir);
+  const ruleCount = sameCats.size;
+  const score = scoreCategorySet(sameCats);
+  const grade: ConfluenceGrade = score >= 4 ? 'A+' : 'A';
+
+  if (buyCats.size > 0 && sellCats.size > 0) {
+    return { allow: false, reason: 'conflict', score, ruleCount, grade, confluenceKey, sameDirCats: sameCats, activeSameDir };
+  }
+
+  if (ruleCount < 2 || score < 3) {
+    return { allow: false, reason: 'below_threshold', score, ruleCount, grade, confluenceKey, sameDirCats: sameCats, activeSameDir };
+  }
+
+  // Seed prior sent tier across the full session day (prevents duplicate tickets after restarts)
+  let prevTier = sentConfluenceTier.get(confluenceKey);
+  if (!prevTier) {
+    const allSameDir = allTodaySym.filter((a) => resolveDirectionalBias(a) === dir);
+    const sentRows = allSameDir.filter((a) => a.telegramSent || pendingTgIds.has(a.id));
+    if (sentRows.length > 0) {
+      let maxSentScore = 0;
+      for (const s of sentRows) {
+        const sMs = new Date(s.time).getTime();
+        const catsAtSend = new Set<AlertCategory>();
+        for (const a of allSameDir) {
+          if (a.time <= s.time && isWithinConfluenceWindow(a, sMs)) catsAtSend.add(a.category);
+        }
+        const sc = scoreCategorySet(catsAtSend);
+        if (sc > maxSentScore) maxSentScore = sc;
+      }
+      prevTier = maxSentScore >= 4 ? 'A+' : 'A';
+      sentConfluenceTier.set(confluenceKey, prevTier);
+    }
+  }
+
+  if (prevTier === 'A+') {
+    return { allow: false, reason: 'already_sent_aplus', score, ruleCount, grade, confluenceKey, prevTier, sameDirCats: sameCats, activeSameDir };
+  }
+  if (prevTier === 'A' && grade === 'A') {
+    return { allow: false, reason: 'already_sent_a', score, ruleCount, grade, confluenceKey, prevTier, sameDirCats: sameCats, activeSameDir };
+  }
+
+  return {
+    allow: true,
+    reason: prevTier === 'A' ? 'upgrade_aplus' : 'confluence_met',
+    score,
+    ruleCount,
+    grade,
+    confluenceKey,
+    prevTier,
+    sameDirCats: sameCats,
+    activeSameDir,
+  };
+}
+
+function dispatchTelegramDraft3Ticket(
+  item: TriggeredAlert,
+  confluenceScoreLine: string | null,
+  confluenceKeyToCommit: string | null,
+  prevConfluenceTier: ConfluenceGrade | undefined,
+  tgMeta?: { dte?: number; timeStopMin?: number | null; oneLotCapital?: number }
+): void {
+  const isOpt = item.instrumentType === 'INDEX_OPT' || item.instrumentType === 'STOCK_OPT';
+  const displayLabel = item.contractLabel || item.sym;
+  const entry = item.entryPrice && item.entryPrice > 0 ? item.entryPrice : item.ltp;
+  const pctDecimals = isOpt ? 1 : 2;
+  const sideIcon = item.side === 'BUY' ? '🟢' : '🔴';
+  const exitPrefix = item.isExitAlert ? 'EXIT · ' : '';
+
+  let headerLine: string;
+  const lines: string[] = [];
+
+  if (isOpt) {
+    const optWord = item.optionType === 'CE' ? 'CALL' : item.optionType === 'PE' ? 'PUT' : 'OPTION';
+    const expInfo = formatExpiryInfo(item.expiry, item.instrumentType, tgMeta?.dte);
+    const contractText =
+      expInfo && item.strike && item.optionType
+        ? `${item.sym} ${expInfo.shortUpper} ${item.strike} ${item.optionType}`
+        : displayLabel;
+    headerLine = `<b>${sideIcon} ${exitPrefix}${item.side} ${optWord} · ${escapeHtml(contractText)}</b>`;
+    lines.push(headerLine);
+    if (expInfo) {
+      lines.push(`Expiry: <b>${expInfo.pretty}</b> · ${expInfo.cycleLabel} (${expInfo.dteLabel})`);
+    } else if (item.expiry) {
+      lines.push(`Expiry: <b>${escapeHtml(item.expiry)}</b>`);
+    }
+    const lotText = item.lotSize
+      ? item.side === 'SELL' && tgMeta?.oneLotCapital && tgMeta.oneLotCapital > 0
+        ? ` | 1 Lot: ${item.lotSize} (Margin ~₹${Math.round(tgMeta.oneLotCapital).toLocaleString('en-IN')})`
+        : ` | 1 Lot: ${item.lotSize} (₹${Math.round(entry * item.lotSize).toLocaleString('en-IN')})`
+      : '';
+    lines.push(`Entry: <b>₹${fmtInrPrice(entry)}</b>${lotText}`);
+  } else {
+    const pctStr = `${item.pct >= 0 ? '+' : ''}${item.pct.toFixed(2)}%`;
+    headerLine = `<b>${sideIcon} ${exitPrefix}${item.side} EQUITY · ${escapeHtml(displayLabel)}</b>`;
+    lines.push(headerLine);
+    lines.push(`Entry: <b>₹${fmtInrPrice(entry)}</b> (${pctStr})`);
+  }
+
+  if (!item.isExitAlert) {
+    if (item.stopLoss && item.stopLoss > 0) {
+      lines.push(`SL: ₹${fmtInrPrice(item.stopLoss)}${fmtRelPct(item.stopLoss, entry, pctDecimals)}`);
+    }
+    if (item.target1 && item.target1 > 0) {
+      lines.push(`T1: ₹${fmtInrPrice(item.target1)}${fmtRelPct(item.target1, entry, pctDecimals)}`);
+    }
+    if (item.target2 && item.target2 > 0) {
+      lines.push(`T2: ₹${fmtInrPrice(item.target2)}${fmtRelPct(item.target2, entry, pctDecimals)}`);
+    }
+    if (isOpt && tgMeta?.timeStopMin && tgMeta.timeStopMin > 0) {
+      lines.push(`Time-Stop: ${tgMeta.timeStopMin} min`);
+    }
+  }
+
+  if (confluenceScoreLine) {
+    lines.push(confluenceScoreLine);
+  }
+  lines.push(`Time: ${istTimeLabel(item.time)}`);
+  const msg = lines.join('\n');
+
+  const logCat: TelegramLogCategory = item.isExitAlert
+    ? 'EXIT_SL_T1_T2'
+    : item.category === 'CUSTOM'
+      ? 'CUSTOM_ALERT'
+      : 'TRADE_ALERT';
+
+  pendingTgIds.add(item.id);
+  enqueueTelegramAlertMessage(
+    msg,
+    (sent) => {
+      pendingTgIds.delete(item.id);
+      if (sent.ok) {
+        item.telegramSent = true;
+        updateJournalTelegramSent([item.id], true);
+      } else if (confluenceKeyToCommit) {
+        if (prevConfluenceTier) {
+          sentConfluenceTier.set(confluenceKeyToCommit, prevConfluenceTier);
+        } else {
+          sentConfluenceTier.delete(confluenceKeyToCommit);
+        }
+      }
+    },
+    {
+      category: logCat,
+      symbol: item.sym,
+      contractLabel: displayLabel,
+      title: `${item.side} ${displayLabel} · ${item.title}`.slice(0, 140),
+      relatedAlertId: item.id,
+    }
+  );
+}
+
 async function emitAlert(
   dedupeKey: string,
   payload: Omit<TriggeredAlert, 'id' | 'time' | 'telegramSent'>,
@@ -1095,85 +1578,26 @@ async function emitAlert(
   if (alerts.length > MAX_ALERTS) alerts.length = MAX_ALERTS;
   recordAlertInJournal(item);
 
-  // One stock/option alert = one separate Telegram message (Draft 3 — Trader Ticket, zero fluff)
+  // One unified Draft 3 Trader Ticket per stock/day via multi-rule confluence (CUSTOM & exits bypass)
   if (!shouldSkipLiveTg && config.telegramEnabled && getTelegramCreds().configured) {
-    const isOpt = payload.instrumentType === 'INDEX_OPT' || payload.instrumentType === 'STOCK_OPT';
-    const displayLabel = payload.contractLabel || payload.sym;
-    const entry = payload.entryPrice && payload.entryPrice > 0 ? payload.entryPrice : payload.ltp;
-    const pctDecimals = isOpt ? 1 : 2;
-    const sideIcon = payload.side === 'BUY' ? '🟢' : '🔴';
-    const exitPrefix = payload.isExitAlert ? 'EXIT · ' : '';
+    const bypassConfluence = Boolean(payload.isExitAlert) || payload.category === 'CUSTOM';
+    let confluenceScoreLine: string | null = null;
+    let confluenceKeyToCommit: string | null = null;
+    let prevConfluenceTier: ConfluenceGrade | undefined;
 
-    let headerLine: string;
-    const lines: string[] = [];
-
-    if (isOpt) {
-      const optWord = payload.optionType === 'CE' ? 'CALL' : payload.optionType === 'PE' ? 'PUT' : 'OPTION';
-      const expInfo = formatExpiryInfo(payload.expiry, payload.instrumentType, tgMeta?.dte);
-      const contractText =
-        expInfo && payload.strike && payload.optionType
-          ? `${payload.sym} ${expInfo.shortUpper} ${payload.strike} ${payload.optionType}`
-          : displayLabel;
-      headerLine = `<b>${sideIcon} ${exitPrefix}${payload.side} ${optWord} · ${escapeHtml(contractText)}</b>`;
-      lines.push(headerLine);
-      if (expInfo) {
-        lines.push(`Expiry: <b>${expInfo.pretty}</b> · ${expInfo.cycleLabel} (${expInfo.dteLabel})`);
-      } else if (payload.expiry) {
-        lines.push(`Expiry: <b>${escapeHtml(payload.expiry)}</b>`);
+    if (!bypassConfluence) {
+      const dirBias = resolveDirectionalBias(payload);
+      const cf = evaluateTelegramConfluence(sessionDate, payload.sym, dirBias, time);
+      if (!cf.allow) {
+        return item;
       }
-      const lotText = payload.lotSize
-        ? payload.side === 'SELL' && tgMeta?.oneLotCapital && tgMeta.oneLotCapital > 0
-          ? ` | 1 Lot: ${payload.lotSize} (Margin ~₹${Math.round(tgMeta.oneLotCapital).toLocaleString('en-IN')})`
-          : ` | 1 Lot: ${payload.lotSize} (₹${Math.round(entry * payload.lotSize).toLocaleString('en-IN')})`
-        : '';
-      lines.push(`Entry: <b>₹${fmtInrPrice(entry)}</b>${lotText}`);
-    } else {
-      const pctStr = `${payload.pct >= 0 ? '+' : ''}${payload.pct.toFixed(2)}%`;
-      headerLine = `<b>${sideIcon} ${exitPrefix}${payload.side} EQUITY · ${escapeHtml(displayLabel)}</b>`;
-      lines.push(headerLine);
-      lines.push(`Entry: <b>₹${fmtInrPrice(entry)}</b> (${pctStr})`);
+      confluenceScoreLine = `Score: ${cf.score} pts (${cf.grade})`;
+      confluenceKeyToCommit = cf.confluenceKey;
+      prevConfluenceTier = cf.prevTier;
+      sentConfluenceTier.set(cf.confluenceKey, cf.grade);
     }
 
-    if (!payload.isExitAlert) {
-      if (payload.stopLoss && payload.stopLoss > 0) {
-        lines.push(`SL: ₹${fmtInrPrice(payload.stopLoss)}${fmtRelPct(payload.stopLoss, entry, pctDecimals)}`);
-      }
-      if (payload.target1 && payload.target1 > 0) {
-        lines.push(`T1: ₹${fmtInrPrice(payload.target1)}${fmtRelPct(payload.target1, entry, pctDecimals)}`);
-      }
-      if (payload.target2 && payload.target2 > 0) {
-        lines.push(`T2: ₹${fmtInrPrice(payload.target2)}${fmtRelPct(payload.target2, entry, pctDecimals)}`);
-      }
-      if (isOpt && tgMeta?.timeStopMin && tgMeta.timeStopMin > 0) {
-        lines.push(`Time-Stop: ${tgMeta.timeStopMin} min`);
-      }
-    }
-
-    lines.push(`Time: ${istTimeLabel(time)}`);
-    const msg = lines.join('\n');
-
-    const logCat: TelegramLogCategory = payload.isExitAlert
-      ? 'EXIT_SL_T1_T2'
-      : payload.category === 'CUSTOM'
-        ? 'CUSTOM_ALERT'
-        : 'TRADE_ALERT';
-
-    enqueueTelegramAlertMessage(
-      msg,
-      (sent) => {
-        if (sent.ok) {
-          item.telegramSent = true;
-          updateJournalTelegramSent([item.id], true);
-        }
-      },
-      {
-        category: logCat,
-        symbol: payload.sym,
-        contractLabel: displayLabel,
-        title: `${payload.side} ${displayLabel} · ${payload.title}`.slice(0, 140),
-        relatedAlertId: item.id,
-      }
-    );
+    dispatchTelegramDraft3Ticket(item, confluenceScoreLine, confluenceKeyToCommit, prevConfluenceTier, tgMeta);
   }
 
   return item;
@@ -1199,14 +1623,53 @@ async function resolveSession0930Anchor(sym: string, sessionDateIst: string): Pr
   }
 }
 
+function getIstMinsNow(): number {
+  const ist = new Date(Date.now() + 5.5 * 3600 * 1000);
+  return ist.getUTCHours() * 60 + ist.getUTCMinutes();
+}
+
+function isAfterOpeningRangeIst(): boolean {
+  const mins = getIstMinsNow();
+  // Wait for 09:15–09:30 IST opening range candle volatility to settle before automated trade alerts
+  return mins >= 9 * 60 + 30 && mins < 15 * 60 + 30;
+}
+
 export async function runAlertScan(options?: { manual?: boolean }): Promise<{ newAlerts: TriggeredAlert[] }> {
   await ensureAlertsHydrated();
   if (scanInProgress) return { newAlerts: [] };
   scanInProgress = true;
   const newAlerts: TriggeredAlert[] = [];
-  const marketClosedManual = Boolean(options?.manual) && getMarketStatus() === 'closed';
+  const marketStatusNow = getMarketStatus();
+  const marketClosedManual = Boolean(options?.manual) && marketStatusNow === 'closed';
+  const todayIst = toIstDateStrAlerts(new Date().toISOString());
+  // Block automated trade alerts during 09:00–09:29 IST (pre-open auction + first 15m whipsaw) and after 14:45 IST (late-day chop / theta crush)
+  const istMinsNow = getIstMinsNow();
+  const inOpeningCooloff =
+    !marketClosedManual && (marketStatusNow === 'pre-open' || (marketStatusNow === 'open' && !isAfterOpeningRangeIst()));
+  const pastEntryCutoff = !marketClosedManual && marketStatusNow === 'open' && istMinsNow >= 14 * 60 + 45;
+  const blockNewEntries = inOpeningCooloff || pastEntryCutoff;
   let offHoursSessionDate: string | null = null;
   const anchorCache = new Map<string, { timeIso: string; price: number } | null>();
+
+  const DAILY_CAPS = {
+    MOMENTUM: 6,
+    SWING_VCP: 4,
+    OPTION_OI: 2,
+    ORB_VWAP: 8,
+    OPTION_SIGNAL: 6,
+    INDEX_OPT: 2,
+    DS_ZONE: 4,
+  } as const;
+
+  const countToday = (category: AlertCategory, instrumentType?: TriggeredAlert['instrumentType']) =>
+    alerts.filter(
+      (a) =>
+        !a.isExitAlert &&
+        (a.sessionDate || toIstDateStrAlerts(a.time)) === todayIst &&
+        a.category === category &&
+        (!instrumentType || a.instrumentType === instrumentType) &&
+        (marketClosedManual || a.telegramSent || pendingTgIds.has(a.id))
+    ).length;
 
   const getAnchor = async (sym: string) => {
     if (!marketClosedManual || !offHoursSessionDate) return null;
@@ -1218,9 +1681,16 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
 
   // Every live stock/option alert gets its own separate Telegram message (never batched)
   const shouldThrottleLiveTg = () => marketClosedManual;
+  const newlyTriggeredSyms = new Map<string, { sym: string; dir: 'BUY' | 'SELL' }>();
+  let scanSwingSummary: Awaited<ReturnType<typeof getSwingLabSummary>> | null = null;
+  let scanOptResult: Awaited<ReturnType<typeof getOptionBuySellSignals>> | null = null;
   const trackCreated = (created: TriggeredAlert | null) => {
     if (!created) return;
     newAlerts.push(created);
+    if (!created.isExitAlert && created.category !== 'CUSTOM') {
+      const dir = resolveDirectionalBias(created);
+      newlyTriggeredSyms.set(`${created.sym.toUpperCase()}:${dir}`, { sym: created.sym.toUpperCase(), dir });
+    }
   };
 
   if (marketClosedManual) {
@@ -1271,6 +1741,9 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
         low: st.low,
       });
     }
+
+    const niftyPct = quoteBySym.get('NIFTY')?.pct ?? 0;
+    const isMarketAligned = (side: AlertSide) => (side === 'BUY' ? niftyPct > -0.5 : niftyPct < 0.5);
 
     const round2 = (n: number) => Math.round(n * 100) / 100;
     const computeEquityAdaptiveLevels = (params: {
@@ -1359,28 +1832,110 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
       }
     }
 
-    // 2. Evaluate Intraday Momentum Buying & Selling Surges across F&O tape
-    if (config.autoBuySell) {
-      const thresh = Math.max(0.5, config.thresholdPct);
+    // 1b. Early 09:20–09:29 IST confirmed equity entries strictly for today's Gap + Zone Watchlist (max 3/day)
+    const inEarlyGapZoneWindow =
+      !marketClosedManual && marketStatusNow === 'open' && istMinsNow >= 9 * 60 + 20 && istMinsNow < 9 * 60 + 30;
+    if (inEarlyGapZoneWindow && config.autoDemandSupply) {
+      let dsEarlyCount = countToday('DS_ZONE');
+      if (dsEarlyCount < EARLY_GAP_ZONE_DAILY_CAP) {
+        if (gapZoneWatchDate !== todayIst || gapZoneWatchlist.length === 0) {
+          await buildAndStoreGapZoneWatchlist({ force: true }).catch(() => []);
+        }
+        const pendingWatch = gapZoneWatchlist.filter((w) => !w.triggered && w.dateStr === todayIst);
+        const firstBarTargetSec = Math.floor(Date.parse(`${todayIst}T03:45:00.000Z`) / 1000); // 09:15 IST
+        for (const w of pendingWatch) {
+          if (dsEarlyCount >= EARLY_GAP_ZONE_DAILY_CAP) break;
+          if (!isMarketAligned(w.side)) continue;
+          const q = quoteBySym.get(w.sym);
+          if (!q || !q.ltp) continue;
+          try {
+            const bars = isActiveBrokerRealtime()
+              ? (await fetchActiveBrokerIntradayCandles(w.sym, '5m')) || (await fetchCandles(w.sym, '5m')).candles
+              : (await fetchCandles(w.sym, '5m')).candles;
+            const firstBar = bars.find(
+              (b) => toIstDateStrAlerts(new Date(b.time * 1000).toISOString()) === todayIst && b.time >= firstBarTargetSec
+            );
+            if (!firstBar || firstBar.volume <= 0 || !firstBar.open || !firstBar.close) continue;
+
+            const confirmed =
+              w.side === 'BUY'
+                ? firstBar.close > firstBar.open && q.ltp >= firstBar.open
+                : firstBar.close < firstBar.open && q.ltp <= firstBar.open;
+            if (!confirmed) continue;
+
+            const entry = q.ltp;
+            const buf = entry * 0.0015;
+            const rawSl = w.side === 'BUY' ? firstBar.low - buf : firstBar.high + buf;
+            const risk = w.side === 'BUY' ? entry - rawSl : rawSl - entry;
+            const riskPct = entry > 0 ? risk / entry : 1;
+            if (risk <= 0 || riskPct < 0.004 || riskPct > 0.035) continue;
+
+            const sl = round2(Math.max(0.05, rawSl));
+            const t1 = round2(Math.max(0.05, w.side === 'BUY' ? entry + risk * 1.5 : entry - risk * 1.5));
+            const t2 = round2(Math.max(0.05, w.side === 'BUY' ? entry + risk * 2.5 : entry - risk * 2.5));
+            const created = await emitAlert(
+              `gapzone:0920:${w.side}:${w.sym}`,
+              {
+                sym: w.sym,
+                name: w.name,
+                sector: w.sector,
+                side: w.side,
+                category: 'DS_ZONE',
+                title: `${w.setupLabel} · 09:20 5m Confirmed`,
+                detail: `Gap ${w.gapPct >= 0 ? '+' : ''}${w.gapPct.toFixed(2)}% · Zone ${w.zoneScore}/100 · Risk ${(riskPct * 100).toFixed(2)}% · R:R 1:1.5 / 1:2.5`,
+                ltp: entry,
+                pct: q.pct,
+                fromOpen: q.fromOpen,
+                source: sm.source,
+                instrumentType: 'EQUITY',
+                contractLabel: w.sym,
+                entryPrice: entry,
+                stopLoss: sl,
+                target1: t1,
+                target2: t2,
+                lotSize: resolveLot(w.sym, entry),
+              },
+              false,
+              shouldThrottleLiveTg
+            );
+            if (created) {
+              w.triggered = true;
+              dsEarlyCount++;
+              trackCreated(created);
+            }
+          } catch {
+            // Skip transient candle fetch errors for individual watchlist symbol
+          }
+        }
+      }
+    }
+
+    // 2. Evaluate Intraday Momentum Buying & Selling Surges (high-conviction, NIFTY-aligned, daily cap)
+    let momToday = countToday('MOMENTUM');
+    if (!blockNewEntries && config.autoBuySell && momToday < DAILY_CAPS.MOMENTUM) {
+      const thresh = Math.max(1.5, config.thresholdPct);
+      const minFromOpen = Math.max(1.0, thresh * 0.55);
       const buyCands: typeof sm.stocks = [];
       const sellCands: typeof sm.stocks = [];
 
       for (const st of sm.stocks) {
-        const nearHigh = st.high > 0 && st.ltp >= st.high * 0.992;
-        const nearLow = st.low > 0 && st.ltp <= st.low * 1.008;
+        const nearHigh = st.high > 0 && st.ltp >= st.high * 0.994;
+        const nearLow = st.low > 0 && st.ltp <= st.low * 1.006;
 
-        if (st.pct >= thresh && st.fromOpen >= Math.min(0.8, thresh * 0.45) && nearHigh) {
+        if (isMarketAligned('BUY') && st.pct >= thresh && st.fromOpen >= minFromOpen && nearHigh) {
           buyCands.push(st);
-        } else if (st.pct <= -thresh && st.fromOpen <= -Math.min(0.8, thresh * 0.45) && nearLow) {
+        } else if (isMarketAligned('SELL') && st.pct <= -thresh && st.fromOpen <= -minFromOpen && nearLow) {
           sellCands.push(st);
         }
       }
 
-      // Log all qualifying intraday momentum movers (up to 25 each side) so Post-Market captures full breadth
       buyCands.sort((a, b) => b.pct - a.pct);
       sellCands.sort((a, b) => a.pct - b.pct);
 
-      for (const st of buyCands.slice(0, 25)) {
+      const momRemaining = Math.max(0, DAILY_CAPS.MOMENTUM - momToday);
+      const sideCap = Math.min(3, momRemaining);
+      for (const st of buyCands.slice(0, sideCap)) {
+        if (momToday >= DAILY_CAPS.MOMENTUM) break;
         const anchor = await getAnchor(st.sym);
         const entry = anchor?.price ?? st.ltp;
         const lv = computeEquityAdaptiveLevels({
@@ -1416,10 +1971,14 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
           shouldThrottleLiveTg,
           anchor?.timeIso
         );
-        trackCreated(created);
+        if (created) {
+          momToday++;
+          trackCreated(created);
+        }
       }
 
-      for (const st of sellCands.slice(0, 25)) {
+      for (const st of sellCands.slice(0, sideCap)) {
+        if (momToday >= DAILY_CAPS.MOMENTUM) break;
         const anchor = await getAnchor(st.sym);
         const entry = anchor?.price ?? st.ltp;
         const lv = computeEquityAdaptiveLevels({
@@ -1455,15 +2014,21 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
           shouldThrottleLiveTg,
           anchor?.timeIso
         );
-        trackCreated(created);
+        if (created) {
+          momToday++;
+          trackCreated(created);
+        }
       }
     }
 
-    // 3. Evaluate Swing Lab VCP Buy Triggers / Stop / Target hits (non-blocking if swing summary ready)
-    if (config.autoSwing) {
+    // 3. Evaluate Swing Lab VCP Buy Triggers / Stop / Target hits (new entries capped daily after 09:30 IST)
+    let vcpToday = countToday('SWING_VCP');
+    if (!inOpeningCooloff && config.autoSwing) {
       try {
         const sw = await getSwingLabSummary();
+        scanSwingSummary = sw;
         for (const item of sw.radar.forming) {
+          if (pastEntryCutoff || vcpToday >= DAILY_CAPS.SWING_VCP) break;
           const q = quoteBySym.get(item.sym);
           if (!q || !item.trigger) continue;
           if (q.ltp >= item.trigger) {
@@ -1495,7 +2060,10 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
               shouldThrottleLiveTg,
               anchor?.timeIso
             );
-            trackCreated(created);
+            if (created) {
+              vcpToday++;
+              trackCreated(created);
+            }
           }
         }
         for (const item of sw.radar.open) {
@@ -1570,10 +2138,12 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
       }
     }
 
-    // 4. Evaluate NIFTY & BANKNIFTY Option Chain PCR / OI Buildup & Unwinding Shifts
-    if (config.autoOptionOi) {
+    // 4. Evaluate NIFTY & BANKNIFTY Option Chain PCR / OI Shifts (strict thresholds, daily cap)
+    let oiToday = countToday('OPTION_OI');
+    if (!blockNewEntries && config.autoOptionOi && oiToday < DAILY_CAPS.OPTION_OI) {
       const formatLakh = (n: number) => `${(n / 100000).toFixed(1)}L`;
       for (const idxSym of ['NIFTY', 'BANKNIFTY']) {
+        if (oiToday >= DAILY_CAPS.OPTION_OI) break;
         try {
           const chain = await getOptionChain(idxSym);
           const { summary, spot, expiry } = chain;
@@ -1593,9 +2163,10 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
 
           // Bullish Put Writing Surge or sharp upward PCR shift / Call Short Covering
           if (
-            (pcr >= 1.22 && netPutWriting > 0) ||
-            pcrShift >= 0.12 ||
-            (summary.totalCallOiChg < -100000 && summary.totalPutOiChg > 100000)
+            isMarketAligned('BUY') &&
+            ((pcr >= 1.3 && netPutWriting > 0) ||
+              pcrShift >= 0.15 ||
+              (summary.totalCallOiChg < -150000 && summary.totalPutOiChg > 150000))
           ) {
             const lv = computeEquityAdaptiveLevels({
               side: 'BUY',
@@ -1636,12 +2207,16 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
               shouldThrottleLiveTg,
               anchor?.timeIso
             );
-            trackCreated(created);
+            if (created) {
+              oiToday++;
+              trackCreated(created);
+            }
           } else if (
             // Bearish Call Writing Surge or sharp downward PCR drop / Put Unwinding
-            (pcr <= 0.74 && netPutWriting < 0) ||
-            pcrShift <= -0.12 ||
-            (summary.totalPutOiChg < -100000 && summary.totalCallOiChg > 100000)
+            isMarketAligned('SELL') &&
+            ((pcr <= 0.68 && netPutWriting < 0) ||
+              pcrShift <= -0.15 ||
+              (summary.totalPutOiChg < -150000 && summary.totalCallOiChg > 150000))
           ) {
             const lv = computeEquityAdaptiveLevels({
               side: 'SELL',
@@ -1682,7 +2257,10 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
               shouldThrottleLiveTg,
               anchor?.timeIso
             );
-            trackCreated(created);
+            if (created) {
+              oiToday++;
+              trackCreated(created);
+            }
           }
         } catch {
           // Ignore when Upstox token unavailable or outside contract window
@@ -1690,13 +2268,24 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
       }
     }
 
-    // 5. Evaluate 15m Opening Range Breakout (ORB), VWAP Cross & Volume Spike signals (all qualifying signals)
-    if (config.autoOrbVwap) {
+    // 5. Evaluate 15m ORB / VWAP signals (HIGH conviction only, >=1.8x vol, today's bars, NIFTY-aligned, daily cap)
+    let orbToday = countToday('ORB_VWAP');
+    if (!blockNewEntries && config.autoOrbVwap && orbToday < DAILY_CAPS.ORB_VWAP) {
       try {
         const orbScan = await getOrbBreakoutScan(Boolean(options?.manual));
-        const topSignals = orbScan.signals.slice(0, 25);
+        const topSignals = orbScan.signals
+          .filter(
+            (sig) =>
+              (marketClosedManual || sig.sessionDate === todayIst) &&
+              sig.highConviction &&
+              sig.volSpike >= 1.8 &&
+              Math.abs(sig.vwapDistPct) >= 0.15 &&
+              isMarketAligned(sig.side)
+          )
+          .slice(0, Math.max(0, DAILY_CAPS.ORB_VWAP - orbToday));
 
         for (const sig of topSignals) {
+          if (orbToday >= DAILY_CAPS.ORB_VWAP) break;
           const anchor = await getAnchor(sig.sym);
           const entry = anchor?.price ?? sig.ltp;
           const q = quoteBySym.get(sig.sym);
@@ -1740,20 +2329,38 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             shouldThrottleLiveTg,
             anchor?.timeIso
           );
-          trackCreated(created);
+          if (created) {
+            orbToday++;
+            trackCreated(created);
+          }
         }
       } catch {
         // Tolerate intraday bar load failure
       }
     }
 
-    // 6. Evaluate Index Option & Stock Option BUY/SELL suggestions (ALL HIGH & MEDIUM conviction signals)
-    if (config.autoOptionSignals) {
+    // 6. Evaluate Index & Stock Option signals (HIGH conviction only, min spot move, NIFTY-aligned, strict daily caps)
+    let optToday = countToday('OPTION_SIGNAL');
+    let idxOptToday = countToday('OPTION_SIGNAL', 'INDEX_OPT');
+    if (!blockNewEntries && config.autoOptionSignals && optToday < DAILY_CAPS.OPTION_SIGNAL) {
       try {
         const optScan = await getOptionBuySellSignals(Boolean(options?.manual));
-        const allOptSignals = optScan.signals.slice(0, 25);
+        scanOptResult = optScan;
+        const allOptSignals = optScan.signals
+          .filter((sig) => {
+            if (sig.conviction !== 'HIGH') return false;
+            const minMove = sig.segment === 'INDEX' ? 0.35 : 1.5;
+            if (Math.abs(sig.spotPct) < minMove) return false;
+            const isBullishOpt =
+              (sig.action === 'BUY' && sig.optionType === 'CE') ||
+              (sig.action === 'SELL' && sig.optionType === 'PE');
+            return isMarketAligned(isBullishOpt ? 'BUY' : 'SELL');
+          })
+          .slice(0, 12);
 
         for (const sig of allOptSignals) {
+          if (optToday >= DAILY_CAPS.OPTION_SIGNAL) break;
+          if (sig.segment === 'INDEX' && idxOptToday >= DAILY_CAPS.INDEX_OPT) continue;
           const anchor = await getAnchor(sig.sym);
           const q = quoteBySym.get(sig.sym);
           const delta = sig.delta ?? 0.5;
@@ -1830,15 +2437,20 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             anchor?.timeIso,
             { dte, timeStopMin, oneLotCapital }
           );
-          trackCreated(created);
+          if (created) {
+            optToday++;
+            if (sig.segment === 'INDEX') idxOptToday++;
+            trackCreated(created);
+          }
         }
       } catch {
         // Tolerate transient option scanner errors
       }
     }
 
-    // 7. Evaluate Strong Demand & Supply Zone Stock Suggestions (daily zones + live rejection confirmation)
-    if (config.autoDemandSupply) {
+    // 7. Evaluate Strong Demand & Supply Zone Stock Suggestions (after 09:30 IST, daily cap)
+    let dsToday = countToday('DS_ZONE');
+    if (!blockNewEntries && config.autoDemandSupply && dsToday < DAILY_CAPS.DS_ZONE) {
       const nowMs = Date.now();
       const shouldRunDs = Boolean(options?.manual) || nowMs - lastDsZoneScanAt >= DS_ZONE_SCAN_INTERVAL_MS;
       if (shouldRunDs) {
@@ -1848,7 +2460,7 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
         const dsUniverse = sm.stocks.filter((st) => st.ltp > 0).slice(0, 40);
         const batchSize = 6;
         let dsAlertsEmitted = 0;
-        const maxDsPerScan = 12;
+        const maxDsPerScan = Math.max(0, DAILY_CAPS.DS_ZONE - dsToday);
 
         for (let b = 0; b < dsUniverse.length && dsAlertsEmitted < maxDsPerScan; b += batchSize) {
           const slice = dsUniverse.slice(b, b + batchSize);
@@ -2022,6 +2634,473 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
         }
       }
     }
+    // 8. Trigger & Instant Cross-Check: immediately evaluate all missing rules for any stock that just fired
+    // (and re-check pending intraday-fresh single-rule stocks every 60s), bypassing top-40 / top-30 / 5m throttles.
+    if (!blockNewEntries && !marketClosedManual && config.telegramEnabled && getTelegramCreds().configured) {
+      const nowCheckMs = Date.now();
+      const targets = new Map<string, { sym: string; dir: 'BUY' | 'SELL'; isNew: boolean }>();
+
+      for (const [key, entry] of newlyTriggeredSyms.entries()) {
+        targets.set(key, { ...entry, isNew: true });
+      }
+
+      // Also pick up any pending today alerts within confluence window whose 60s re-check elapsed
+      for (const a of alerts) {
+        if (a.isExitAlert || a.category === 'CUSTOM') continue;
+        if ((a.sessionDate || toIstDateStrAlerts(a.time)) !== todayIst) continue;
+        if (!isWithinConfluenceWindow(a, nowCheckMs)) continue;
+        const symUpper = (a.sym || '').toUpperCase();
+        const dir = resolveDirectionalBias(a);
+        const key = `${symUpper}:${dir}`;
+        if (targets.has(key)) continue;
+        const lastChk = crossCheckCooldown.get(key) || 0;
+        if (nowCheckMs - lastChk < CROSS_CHECK_COOLDOWN_MS) continue;
+        const tier = sentConfluenceTier.get(`${todayIst}:${symUpper}:${dir}`);
+        if (tier === 'A+') continue;
+        targets.set(key, { sym: symUpper, dir, isNew: false });
+      }
+
+      const orderedTargets = Array.from(targets.entries())
+        .sort((a, b) => Number(b[1].isNew) - Number(a[1].isNew))
+        .slice(0, MAX_CROSS_CHECKS_PER_SCAN);
+
+      if (orderedTargets.length > 0) {
+        const minDsScore = Math.max(55, Math.min(95, Number(config.demandSupplyMinScore) || 70));
+        const momThresh = Math.max(1.5, config.thresholdPct);
+        const momMinFromOpen = Math.max(1.0, momThresh * 0.55);
+        const stockTickBySym = new Map(sm.stocks.map((s) => [s.sym.toUpperCase(), s]));
+
+        for (const [key, { sym, dir }] of orderedTargets) {
+          const cfBefore = evaluateTelegramConfluence(todayIst, sym, dir);
+          if (cfBefore.reason === 'conflict' || cfBefore.reason === 'already_sent_aplus') {
+            crossCheckCooldown.set(key, nowCheckMs);
+            continue;
+          }
+          crossCheckCooldown.set(key, nowCheckMs);
+
+          const st = quoteBySym.get(sym);
+          const fullTick = stockTickBySym.get(sym);
+          if (!st || !st.ltp) continue;
+          const haveCats = cfBefore.sameDirCats;
+          const foundMetaById = new Map<string, { dte?: number; timeStopMin?: number | null; oneLotCapital?: number }>();
+          const newlyAdded: TriggeredAlert[] = [];
+
+          // 8a. MOMENTUM (zero network calls)
+          if (!haveCats.has('MOMENTUM') && config.autoBuySell && isMarketAligned(dir)) {
+            const nearHigh = st.high > 0 && st.ltp >= st.high * 0.994;
+            const nearLow = st.low > 0 && st.ltp <= st.low * 1.006;
+            const momMatch =
+              dir === 'BUY'
+                ? st.pct >= momThresh && st.fromOpen >= momMinFromOpen && nearHigh
+                : st.pct <= -momThresh && st.fromOpen <= -momMinFromOpen && nearLow;
+            if (momMatch) {
+              const lv = computeEquityAdaptiveLevels({ side: dir, entry: st.ltp, mode: 'MOMENTUM', high: st.high, low: st.low });
+              const c = await emitAlert(
+                `mom:${dir}:${sym}`,
+                {
+                  sym,
+                  name: st.name,
+                  sector: st.sector,
+                  side: dir,
+                  category: 'MOMENTUM',
+                  title: dir === 'BUY' ? `Strong Open Buying Surge (≥ +${momThresh}%)` : `Heavy Open Selling Breakdown (≤ -${momThresh}%)`,
+                  detail: `${dir === 'BUY' ? `Near Day High (₹${st.high.toFixed(2)})` : `Near Day Low (₹${st.low.toFixed(2)})`} · ${st.fromOpen >= 0 ? '+' : ''}${st.fromOpen.toFixed(2)}% from open · ${lv.note}`,
+                  ltp: st.ltp,
+                  pct: st.pct,
+                  fromOpen: st.fromOpen,
+                  source: sm.source,
+                  instrumentType: 'EQUITY',
+                  contractLabel: sym,
+                  entryPrice: st.ltp,
+                  stopLoss: lv.stopLoss,
+                  target1: lv.target1,
+                  target2: lv.target2,
+                  lotSize: resolveLot(sym, st.ltp),
+                },
+                false,
+                true
+              );
+              if (c) {
+                newlyAdded.push(c);
+                newAlerts.push(c);
+              }
+            }
+          }
+
+          // 8b. SWING_VCP (BUY only, reuses cached Swing Lab summary)
+          if (!haveCats.has('SWING_VCP') && dir === 'BUY' && config.autoSwing) {
+            try {
+              const sw = scanSwingSummary || (await getSwingLabSummary());
+              scanSwingSummary = sw;
+              const item = sw.radar.forming.find((f) => f.sym.toUpperCase() === sym);
+              if (item && item.trigger && st.ltp >= item.trigger) {
+                const c = await emitAlert(
+                  `vcp:BUY:${sym}`,
+                  {
+                    sym,
+                    name: st.name,
+                    sector: item.sector,
+                    side: 'BUY',
+                    category: 'SWING_VCP',
+                    title: `VCP Buy Trigger Crossed (₹${item.trigger.toFixed(2)})`,
+                    detail: `Stop ₹${item.stop.toFixed(2)} · 3R Target ₹${item.target.toFixed(2)} · Risk ${item.riskPct.toFixed(1)}%`,
+                    ltp: st.ltp,
+                    pct: st.pct,
+                    fromOpen: st.fromOpen,
+                    source: sm.source,
+                    instrumentType: 'EQUITY',
+                    contractLabel: sym,
+                    entryPrice: st.ltp,
+                    stopLoss: Math.round(item.stop * 100) / 100,
+                    target1: Math.round(item.target * 100) / 100,
+                    target2: Math.round(item.target * 1.03 * 100) / 100,
+                    lotSize: resolveLot(sym, st.ltp),
+                  },
+                  false,
+                  true
+                );
+                if (c) {
+                  newlyAdded.push(c);
+                  newAlerts.push(c);
+                }
+              }
+            } catch {
+              // ignore transient swing summary error
+            }
+          }
+
+          // 8c. ORB_VWAP (single stock directly — bypasses top-30 cap of getOrbBreakoutScan)
+          if (!haveCats.has('ORB_VWAP') && fullTick && config.autoOrbVwap && isMarketAligned(dir)) {
+            try {
+              const bars5m = await fetchSession5mBars(sym);
+              const sig = evaluateOrbForStock(fullTick, bars5m, { requireTodayIst: todayIst });
+              if (
+                sig &&
+                sig.side === dir &&
+                sig.highConviction &&
+                sig.volSpike >= 1.8 &&
+                Math.abs(sig.vwapDistPct) >= 0.15
+              ) {
+                const lv = computeEquityAdaptiveLevels({
+                  side: sig.side,
+                  entry: st.ltp,
+                  mode: 'ORB_VWAP',
+                  high: st.high,
+                  low: st.low,
+                  vwap: sig.vwap,
+                  orbHigh: sig.orbHigh,
+                  orbLow: sig.orbLow,
+                });
+                const levelText =
+                  sig.side === 'BUY'
+                    ? `15m ORB High ₹${sig.orbHigh.toLocaleString('en-IN')}`
+                    : `15m ORB Low ₹${sig.orbLow.toLocaleString('en-IN')}`;
+                const c = await emitAlert(
+                  `orb:${sig.signal}:${sym}`,
+                  {
+                    sym,
+                    name: st.name,
+                    sector: st.sector,
+                    side: sig.side,
+                    category: 'ORB_VWAP',
+                    title: `${sig.signalLabel} (${sig.volSpike.toFixed(1)}x Vol)`,
+                    detail: `${levelText} · VWAP ₹${sig.vwap.toLocaleString('en-IN')} (${sig.vwapDistPct >= 0 ? '+' : ''}${sig.vwapDistPct.toFixed(2)}%) · ${lv.note}`,
+                    ltp: st.ltp,
+                    pct: sig.pct,
+                    fromOpen: sig.fromOpen,
+                    source: sm.source,
+                    instrumentType: 'EQUITY',
+                    contractLabel: sym,
+                    entryPrice: st.ltp,
+                    stopLoss: lv.stopLoss,
+                    target1: lv.target1,
+                    target2: lv.target2,
+                    lotSize: resolveLot(sym, st.ltp),
+                  },
+                  false,
+                  true
+                );
+                if (c) {
+                  newlyAdded.push(c);
+                  newAlerts.push(c);
+                }
+              }
+            } catch {
+              // ignore transient 5m bar fetch error
+            }
+          }
+
+          // 8d. DS_ZONE (single stock directly — bypasses top-40 & 5-minute throttle)
+          if (!haveCats.has('DS_ZONE') && fullTick && config.autoDemandSupply) {
+            try {
+              const { candles } = await fetchCandles(sym, '1d');
+              if (candles.length >= 30) {
+                const lastBar = candles[candles.length - 1];
+                const nowTs = Date.now();
+                let cachedZone = dsZoneMemo.get(sym);
+                if (
+                  !cachedZone ||
+                  nowTs - cachedZone.ts >= DS_ZONE_MEMO_TTL_MS ||
+                  cachedZone.lastBarTime !== lastBar.time ||
+                  cachedZone.lastBarClose !== lastBar.close
+                ) {
+                  const atrArr = calcAtr(candles, 14);
+                  const lastAtr = atrArr[atrArr.length - 1] || st.ltp * 0.015;
+                  const zones = detectDemandSupplyZones(candles, atrArr);
+                  if (dsZoneMemo.size >= 150) {
+                    const oldestKey = dsZoneMemo.keys().next().value;
+                    if (oldestKey) dsZoneMemo.delete(oldestKey);
+                  }
+                  cachedZone = { ts: nowTs, lastBarTime: lastBar.time, lastBarClose: lastBar.close, lastAtr, zones };
+                  dsZoneMemo.set(sym, cachedZone);
+                }
+
+                if (dir === 'BUY') {
+                  const demandHit = cachedZone.zones
+                    .filter(
+                      (z) =>
+                        z.type === 'demand' &&
+                        (z.status === 'Fresh' || z.status === 'Tested') &&
+                        z.score >= minDsScore &&
+                        st.ltp >= z.distal &&
+                        (st.ltp <= z.proximal * 1.015 || (st.low > 0 && st.low <= z.proximal && st.low >= z.distal * 0.995 && st.ltp <= z.proximal * 1.02))
+                    )
+                    .sort((a, b) => b.score - a.score)[0];
+                  if (demandHit && (st.fromOpen >= 0.2 || fullTick.ltp >= fullTick.open)) {
+                    const sl = Math.round((demandHit.distal - cachedZone.lastAtr * 0.25) * 100) / 100;
+                    const risk = st.ltp - sl;
+                    if (risk > 0 && risk / st.ltp <= 0.07) {
+                      const c = await emitAlert(
+                        `dszone:BUY:${sym}`,
+                        {
+                          sym,
+                          name: st.name,
+                          sector: st.sector,
+                          side: 'BUY',
+                          category: 'DS_ZONE',
+                          title: `Strong Demand Zone (${demandHit.score}/100 · ${demandHit.grade})`,
+                          detail: `Zone ₹${demandHit.distal.toFixed(2)}–₹${demandHit.proximal.toFixed(2)} · ${demandHit.status} · R:R 1:1.5 / 1:2.5`,
+                          ltp: st.ltp,
+                          pct: st.pct,
+                          fromOpen: st.fromOpen,
+                          source: sm.source,
+                          instrumentType: 'EQUITY',
+                          contractLabel: sym,
+                          entryPrice: st.ltp,
+                          stopLoss: sl,
+                          target1: Math.round((st.ltp + risk * 1.5) * 100) / 100,
+                          target2: Math.round((st.ltp + risk * 2.5) * 100) / 100,
+                          lotSize: resolveLot(sym, st.ltp),
+                        },
+                        false,
+                        true
+                      );
+                      if (c) {
+                        newlyAdded.push(c);
+                        newAlerts.push(c);
+                      }
+                    }
+                  }
+                } else {
+                  const supplyHit = cachedZone.zones
+                    .filter(
+                      (z) =>
+                        z.type === 'supply' &&
+                        (z.status === 'Fresh' || z.status === 'Tested') &&
+                        z.score >= minDsScore &&
+                        st.ltp <= z.distal &&
+                        (st.ltp >= z.proximal * 0.985 || (st.high > 0 && st.high >= z.proximal && st.high <= z.distal * 1.005 && st.ltp >= z.proximal * 0.98))
+                    )
+                    .sort((a, b) => b.score - a.score)[0];
+                  if (supplyHit && (st.fromOpen <= -0.2 || fullTick.ltp <= fullTick.open)) {
+                    const sl = Math.round((supplyHit.distal + cachedZone.lastAtr * 0.25) * 100) / 100;
+                    const risk = sl - st.ltp;
+                    if (risk > 0 && risk / st.ltp <= 0.07) {
+                      const c = await emitAlert(
+                        `dszone:SELL:${sym}`,
+                        {
+                          sym,
+                          name: st.name,
+                          sector: st.sector,
+                          side: 'SELL',
+                          category: 'DS_ZONE',
+                          title: `Strong Supply Zone (${supplyHit.score}/100 · ${supplyHit.grade})`,
+                          detail: `Zone ₹${supplyHit.proximal.toFixed(2)}–₹${supplyHit.distal.toFixed(2)} · ${supplyHit.status} · R:R 1:1.5 / 1:2.5`,
+                          ltp: st.ltp,
+                          pct: st.pct,
+                          fromOpen: st.fromOpen,
+                          source: sm.source,
+                          instrumentType: 'EQUITY',
+                          contractLabel: sym,
+                          entryPrice: st.ltp,
+                          stopLoss: sl,
+                          target1: Math.round((st.ltp - risk * 1.5) * 100) / 100,
+                          target2: Math.round((st.ltp - risk * 2.5) * 100) / 100,
+                          lotSize: resolveLot(sym, st.ltp),
+                        },
+                        false,
+                        true
+                      );
+                      if (c) {
+                        newlyAdded.push(c);
+                        newAlerts.push(c);
+                      }
+                    }
+                  }
+                }
+              }
+            } catch {
+              // ignore transient daily candle fetch error
+            }
+          }
+
+          // 8e. OPTION_OI (NIFTY / BANKNIFTY only)
+          if (!haveCats.has('OPTION_OI') && config.autoOptionOi && (sym === 'NIFTY' || sym === 'BANKNIFTY') && isMarketAligned(dir)) {
+            try {
+              const chain = await getOptionChain(sym);
+              const { summary, spot, expiry } = chain;
+              const pcr = summary.pcrOi;
+              if (pcr != null && spot) {
+                const netPutWriting = summary.totalPutOiChg - summary.totalCallOiChg;
+                const oiMatch =
+                  dir === 'BUY'
+                    ? (pcr >= 1.3 && netPutWriting > 0) || (summary.totalCallOiChg < -150000 && summary.totalPutOiChg > 150000)
+                    : (pcr <= 0.68 && netPutWriting < 0) || (summary.totalPutOiChg < -150000 && summary.totalCallOiChg > 150000);
+                if (oiMatch) {
+                  const lv = computeEquityAdaptiveLevels({ side: dir, entry: spot, mode: 'OPTION_OI', high: st.high, low: st.low });
+                  const c = await emitAlert(
+                    `oi:${dir}:${sym}`,
+                    {
+                      sym,
+                      name: `${sym} Options (${expiry})`,
+                      sector: 'Option Chain',
+                      side: dir,
+                      category: 'OPTION_OI',
+                      title: dir === 'BUY' ? `Bullish Option OI Shift (PCR ${pcr.toFixed(2)})` : `Bearish Option OI Shift (PCR ${pcr.toFixed(2)})`,
+                      detail: `Max Pain ${summary.maxPain ?? '—'} · Put ${summary.maxPutOiStrike ?? '—'} · Call ${summary.maxCallOiStrike ?? '—'} · ${lv.note}`,
+                      ltp: spot,
+                      pct: st.pct,
+                      fromOpen: st.fromOpen,
+                      source: 'upstox',
+                      instrumentType: 'EQUITY',
+                      contractLabel: sym,
+                      entryPrice: spot,
+                      stopLoss: lv.stopLoss,
+                      target1: lv.target1,
+                      target2: lv.target2,
+                      lotSize: resolveLot(sym, spot),
+                    },
+                    false,
+                    true
+                  );
+                  if (c) {
+                    newlyAdded.push(c);
+                    newAlerts.push(c);
+                  }
+                }
+              }
+            } catch {
+              // ignore transient option chain error
+            }
+          }
+
+          // 8f. OPTION_SIGNAL (reuses cached option scan — bypasses slice(0, 12) limit)
+          if (!haveCats.has('OPTION_SIGNAL') && config.autoOptionSignals && isMarketAligned(dir)) {
+            try {
+              const optScan = scanOptResult || (await getOptionBuySellSignals(false));
+              scanOptResult = optScan;
+              const optMatch = optScan.signals.find((sig) => {
+                if (sig.sym.toUpperCase() !== sym || sig.conviction !== 'HIGH') return false;
+                const minMove = sig.segment === 'INDEX' ? 0.35 : 1.5;
+                if (Math.abs(sig.spotPct) < minMove) return false;
+                const isBullishOpt =
+                  (sig.action === 'BUY' && sig.optionType === 'CE') ||
+                  (sig.action === 'SELL' && sig.optionType === 'PE');
+                return (isBullishOpt ? 'BUY' : 'SELL') === dir;
+              });
+              if (optMatch) {
+                const c = await emitAlert(
+                  `optsig:${optMatch.segment}:${optMatch.sym}:${optMatch.action}:${optMatch.optionType}:${optMatch.strike}`,
+                  {
+                    sym: optMatch.sym,
+                    name: optMatch.name,
+                    sector: optMatch.segment === 'INDEX' ? 'Index Options' : `Stock Options · ${optMatch.sector}`,
+                    side: optMatch.action,
+                    category: 'OPTION_SIGNAL',
+                    title: `${optMatch.action} ${optMatch.contractLabel} (${optMatch.conviction} · 1 Lot = ${optMatch.lotSize})`,
+                    detail: `Entry ₹${optMatch.entryPrice} · SL ₹${optMatch.stopLoss} · T1 ₹${optMatch.target1} · T2 ₹${optMatch.target2} · ${optMatch.rationale}`,
+                    ltp: optMatch.entryPrice,
+                    pct: optMatch.spotPct,
+                    fromOpen: optMatch.fromOpen,
+                    source: optScan.source,
+                    instrumentType: optMatch.segment === 'INDEX' ? 'INDEX_OPT' : 'STOCK_OPT',
+                    contractLabel: optMatch.contractLabel,
+                    optionType: optMatch.optionType,
+                    strike: optMatch.strike,
+                    expiry: optMatch.expiry,
+                    optionInstrumentKey: optMatch.instrumentKey,
+                    underlyingEntry: optMatch.spot,
+                    entryPrice: optMatch.entryPrice,
+                    stopLoss: optMatch.stopLoss,
+                    target1: optMatch.target1,
+                    target2: optMatch.target2,
+                    lotSize: optMatch.lotSize,
+                    delta: optMatch.delta ?? 0.5,
+                  },
+                  false,
+                  true,
+                  undefined,
+                  { dte: optMatch.dte, timeStopMin: optMatch.timeStopMin, oneLotCapital: optMatch.oneLotCapital }
+                );
+                if (c) {
+                  newlyAdded.push(c);
+                  newAlerts.push(c);
+                  foundMetaById.set(c.id, {
+                    dte: optMatch.dte,
+                    timeStopMin: optMatch.timeStopMin,
+                    oneLotCapital: optMatch.oneLotCapital,
+                  });
+                }
+              }
+            } catch {
+              // ignore transient option scan error
+            }
+          }
+
+          // Re-evaluate confluence once ALL missing rules have been checked for this symbol
+          if (newlyAdded.length > 0) {
+            const cfAfter = evaluateTelegramConfluence(todayIst, sym, dir);
+            if (cfAfter.allow) {
+              // Pick the strongest rule for the single unified Draft 3 ticket (prefer structure rules with real levels)
+              const priorityRank = (cat: AlertCategory) =>
+                cat === 'DS_ZONE' ? 1 : cat === 'ORB_VWAP' ? 2 : cat === 'SWING_VCP' ? 3 : cat === 'OPTION_SIGNAL' ? 4 : 5;
+              const best = [...cfAfter.activeSameDir].sort((a, b) => priorityRank(a.category) - priorityRank(b.category))[0];
+              if (best) {
+                const cap =
+                  best.category === 'OPTION_SIGNAL' && best.instrumentType === 'INDEX_OPT'
+                    ? DAILY_CAPS.INDEX_OPT
+                    : DAILY_CAPS[best.category as keyof typeof DAILY_CAPS] ?? 99;
+                const used =
+                  best.category === 'OPTION_SIGNAL' && best.instrumentType === 'INDEX_OPT'
+                    ? countToday('OPTION_SIGNAL', 'INDEX_OPT')
+                    : countToday(best.category);
+                if (used < cap) {
+                  const prevTier = cfAfter.prevTier;
+                  sentConfluenceTier.set(cfAfter.confluenceKey, cfAfter.grade);
+                  dispatchTelegramDraft3Ticket(
+                    best,
+                    `Score: ${cfAfter.score} pts (${cfAfter.grade})`,
+                    cfAfter.confluenceKey,
+                    prevTier,
+                    foundMetaById.get(best.id)
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   } finally {
     scanInProgress = false;
   }
@@ -2034,7 +3113,7 @@ export function startAlertScanner() {
   scannerStarted = true;
   setInterval(() => {
     const status = getMarketStatus();
-    if (status === 'open' || status === 'pre-open') {
+    if (status === 'open') {
       runAlertScan().catch(() => {});
     }
   }, 10000);
@@ -2047,10 +3126,12 @@ export function startAlertScanner() {
       morningTokenCheckTime: config.morningTokenCheckTime,
       morningBrief: config.morningBrief,
       morningBriefTime: config.morningBriefTime,
+      autoDemandSupply: config.autoDemandSupply,
       telegramEnabled: config.telegramEnabled,
     }),
     sendTelegramText,
-    triggerPreMarketBattlePlanTelegram
+    triggerPreMarketBattlePlanTelegram,
+    triggerGapZoneWatchlistTelegram
   );
 
   startPostMarketScheduler(
@@ -2083,10 +3164,10 @@ export function startAlertScanner() {
       })
   );
 
-  // Run one immediate scan shortly after boot if the market is currently open
+  // Run one immediate scan shortly after boot if the regular session is currently open
   setTimeout(() => {
     const status = getMarketStatus();
-    if (status === 'open' || status === 'pre-open') {
+    if (status === 'open') {
       runAlertScan().catch(() => {});
     }
   }, 3000).unref();
@@ -2140,16 +3221,18 @@ export async function runBackgroundCronTick(): Promise<{
         morningTokenCheckTime: config.morningTokenCheckTime,
         morningBrief: config.morningBrief,
         morningBriefTime: config.morningBriefTime,
+        autoDemandSupply: config.autoDemandSupply,
         telegramEnabled: config.telegramEnabled,
       },
       sendTelegramText,
-      triggerPreMarketBattlePlanTelegram
+      triggerPreMarketBattlePlanTelegram,
+      triggerGapZoneWatchlistTelegram
     ).catch(() => [] as string[]);
     schedulesTriggered.push(...morningFired);
 
     let scanned = false;
     let newAlerts = 0;
-    if (marketStatus === 'open' || marketStatus === 'pre-open') {
+    if (marketStatus === 'open') {
       scanned = true;
       const scanRes = await runAlertScan().catch(() => ({ newAlerts: [] as TriggeredAlert[] }));
       newAlerts = scanRes.newAlerts.length;
