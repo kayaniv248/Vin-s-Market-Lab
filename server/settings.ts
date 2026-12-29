@@ -468,6 +468,35 @@ export function recordRecipientDeliveryStatus(chatId: string, ok: boolean, error
   scheduleRecipientStatusDbFlush();
 }
 
+export function migrateTelegramRecipientChatId(oldChatId: string, newChatId: string): boolean {
+  loadSettingsOnce();
+  const normalizedNew = normalizeTelegramChatId(newChatId);
+  if (!normalizedNew) return false;
+  const list = currentSettings.telegramRecipients || [];
+  const oldIdx = list.findIndex((r) => r.chatId.toLowerCase() === oldChatId.toLowerCase());
+  if (oldIdx === -1) return false;
+
+  const newExistsIdx = list.findIndex(
+    (r, idx) => idx !== oldIdx && r.chatId.toLowerCase() === normalizedNew.toLowerCase()
+  );
+  if (newExistsIdx !== -1) {
+    // New supergroup ID is already saved — drop the obsolete basic-group duplicate
+    currentSettings.telegramRecipients = list.filter((_, idx) => idx !== oldIdx);
+  } else {
+    const next = [...list];
+    next[oldIdx] = {
+      ...next[oldIdx],
+      chatId: normalizedNew,
+      type: 'supergroup',
+      lastError: null,
+    };
+    currentSettings.telegramRecipients = next;
+  }
+  saveSettings();
+  queueRecipientsDbWrite();
+  return true;
+}
+
 export function isBrokerConfigured(id: BrokerId): boolean {
   if (id === 'yahoo') return true;
   const def = BROKER_DEFINITIONS[id];

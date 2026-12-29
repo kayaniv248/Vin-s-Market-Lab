@@ -61,6 +61,7 @@ import {
   getPersistedAlertOverrides,
   getTelegramRecipients,
   hydrateSettingsFromDb,
+  migrateTelegramRecipientChatId,
   normalizeTelegramChatId,
   recordRecipientDeliveryStatus,
   savePersistedAlertConfig,
@@ -505,6 +506,9 @@ function formatTelegramError(rawMsg: string, chatId?: string): string {
   if (lower.includes('user is deactivated')) {
     return 'This Telegram account has been deactivated.';
   }
+  if (lower.includes('upgraded to a supergroup')) {
+    return 'This group was upgraded to a Supergroup — use its new -100... Chat ID (run Detect Users to grab the updated ID).';
+  }
   if (lower.includes('administrator rights') || lower.includes('not enough rights')) {
     return `Promote ${botRef} to Admin in this Group/Channel so it can send messages.`;
   }
@@ -552,14 +556,16 @@ async function deliverSingleTelegramMessage(
   htmlText: string
 ): Promise<{ chatId: string; ok: boolean; error?: string }> {
   const maxAttempts = 4;
+  let currentChatId = chatId;
+  let migrated = false;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const { res, json } = await paceChatSend(chatId, async () => {
+      const { res, json } = await paceChatSend(currentChatId, async () => {
         const response = await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            chat_id: chatId,
+            chat_id: currentChatId,
             text: htmlText,
             parse_mode: 'HTML',
             disable_web_page_preview: true,
@@ -569,6 +575,15 @@ async function deliverSingleTelegramMessage(
         const body: any = await response.json().catch(() => ({}));
         return { res: response, json: body };
       });
+
+      const migrateTo = json?.parameters?.migrate_to_chat_id;
+      if (!res.ok && migrateTo != null && !migrated && attempt < maxAttempts - 1) {
+        const newChatId = String(migrateTo).trim();
+        migrated = true;
+        migrateTelegramRecipientChatId(currentChatId, newChatId);
+        currentChatId = newChatId;
+        continue;
+      }
 
       if (res.status === 429 && attempt < maxAttempts - 1) {
         const retrySec = Number(json?.parameters?.retry_after || 2);
@@ -580,23 +595,23 @@ async function deliverSingleTelegramMessage(
 
       if (!res.ok || !json.ok) {
         const raw = String(json?.description || `Telegram HTTP ${res.status}`);
-        const msg = formatTelegramError(raw, chatId);
-        recordRecipientDeliveryStatus(chatId, false, msg);
-        return { chatId, ok: false, error: msg };
+        const msg = formatTelegramError(raw, currentChatId);
+        recordRecipientDeliveryStatus(currentChatId, false, msg);
+        return { chatId: currentChatId, ok: false, error: msg };
       }
-      recordRecipientDeliveryStatus(chatId, true);
-      return { chatId, ok: true };
+      recordRecipientDeliveryStatus(currentChatId, true);
+      return { chatId: currentChatId, ok: true };
     } catch (err: any) {
       if (attempt < maxAttempts - 1) {
         await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
         continue;
       }
       const msg = err?.message || 'Telegram request failed';
-      recordRecipientDeliveryStatus(chatId, false, msg);
-      return { chatId, ok: false, error: msg };
+      recordRecipientDeliveryStatus(currentChatId, false, msg);
+      return { chatId: currentChatId, ok: false, error: msg };
     }
   }
-  return { chatId, ok: false, error: 'Telegram delivery failed after retries' };
+  return { chatId: currentChatId, ok: false, error: 'Telegram delivery failed after retries' };
 }
 
 export async function sendTelegramText(
@@ -707,11 +722,13 @@ async function deliverSingleTelegramPhoto(
 ): Promise<{ chatId: string; ok: boolean; error?: string }> {
   const safeCaption = captionHtml.slice(0, 1020);
   const maxAttempts = 4;
+  let currentChatId = chatId;
+  let migrated = false;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const { res, json } = await paceChatSend(chatId, async () => {
+      const { res, json } = await paceChatSend(currentChatId, async () => {
         const form = new FormData();
-        form.append('chat_id', chatId);
+        form.append('chat_id', currentChatId);
         form.append('photo', new Blob([new Uint8Array(imageBuffer)], { type: mimeType }), filename);
         if (safeCaption) {
           form.append('caption', safeCaption);
@@ -726,6 +743,14 @@ async function deliverSingleTelegramPhoto(
         const body: any = await response.json().catch(() => ({}));
         return { res: response, json: body };
       });
+      const migrateTo = json?.parameters?.migrate_to_chat_id;
+      if (!res.ok && migrateTo != null && !migrated && attempt < maxAttempts - 1) {
+        const newChatId = String(migrateTo).trim();
+        migrated = true;
+        migrateTelegramRecipientChatId(currentChatId, newChatId);
+        currentChatId = newChatId;
+        continue;
+      }
       if (res.status === 429 && attempt < maxAttempts - 1) {
         const retrySec = Number(json?.parameters?.retry_after || 2);
         await new Promise((r) =>
@@ -735,23 +760,23 @@ async function deliverSingleTelegramPhoto(
       }
       if (!res.ok || !json.ok) {
         const raw = String(json?.description || `Telegram HTTP ${res.status}`);
-        const msg = formatTelegramError(raw, chatId);
-        recordRecipientDeliveryStatus(chatId, false, msg);
-        return { chatId, ok: false, error: msg };
+        const msg = formatTelegramError(raw, currentChatId);
+        recordRecipientDeliveryStatus(currentChatId, false, msg);
+        return { chatId: currentChatId, ok: false, error: msg };
       }
-      recordRecipientDeliveryStatus(chatId, true);
-      return { chatId, ok: true };
+      recordRecipientDeliveryStatus(currentChatId, true);
+      return { chatId: currentChatId, ok: true };
     } catch (err: any) {
       if (attempt < maxAttempts - 1) {
         await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
         continue;
       }
       const msg = err?.message || 'Telegram photo upload failed';
-      recordRecipientDeliveryStatus(chatId, false, msg);
-      return { chatId, ok: false, error: msg };
+      recordRecipientDeliveryStatus(currentChatId, false, msg);
+      return { chatId: currentChatId, ok: false, error: msg };
     }
   }
-  return { chatId, ok: false, error: 'Telegram photo upload failed after retries' };
+  return { chatId: currentChatId, ok: false, error: 'Telegram photo upload failed after retries' };
 }
 
 export async function sendTelegramPhoto(
@@ -869,11 +894,13 @@ async function deliverSingleTelegramDocument(
 ): Promise<{ chatId: string; ok: boolean; error?: string }> {
   const safeCaption = captionHtml.slice(0, 1020);
   const maxAttempts = 4;
+  let currentChatId = chatId;
+  let migrated = false;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const { res, json } = await paceChatSend(chatId, async () => {
+      const { res, json } = await paceChatSend(currentChatId, async () => {
         const form = new FormData();
-        form.append('chat_id', chatId);
+        form.append('chat_id', currentChatId);
         form.append('document', new Blob([new Uint8Array(docBuffer)], { type: mimeType }), filename);
         if (safeCaption) {
           form.append('caption', safeCaption);
@@ -887,6 +914,14 @@ async function deliverSingleTelegramDocument(
         const body: any = await response.json().catch(() => ({}));
         return { res: response, json: body };
       });
+      const migrateTo = json?.parameters?.migrate_to_chat_id;
+      if (!res.ok && migrateTo != null && !migrated && attempt < maxAttempts - 1) {
+        const newChatId = String(migrateTo).trim();
+        migrated = true;
+        migrateTelegramRecipientChatId(currentChatId, newChatId);
+        currentChatId = newChatId;
+        continue;
+      }
       if (res.status === 429 && attempt < maxAttempts - 1) {
         const retrySec = Number(json?.parameters?.retry_after || 2);
         await new Promise((r) =>
@@ -896,23 +931,23 @@ async function deliverSingleTelegramDocument(
       }
       if (!res.ok || !json.ok) {
         const raw = String(json?.description || `Telegram HTTP ${res.status}`);
-        const msg = formatTelegramError(raw, chatId);
-        recordRecipientDeliveryStatus(chatId, false, msg);
-        return { chatId, ok: false, error: msg };
+        const msg = formatTelegramError(raw, currentChatId);
+        recordRecipientDeliveryStatus(currentChatId, false, msg);
+        return { chatId: currentChatId, ok: false, error: msg };
       }
-      recordRecipientDeliveryStatus(chatId, true);
-      return { chatId, ok: true };
+      recordRecipientDeliveryStatus(currentChatId, true);
+      return { chatId: currentChatId, ok: true };
     } catch (err: any) {
       if (attempt < maxAttempts - 1) {
         await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
         continue;
       }
       const msg = err?.message || 'Telegram document upload failed';
-      recordRecipientDeliveryStatus(chatId, false, msg);
-      return { chatId, ok: false, error: msg };
+      recordRecipientDeliveryStatus(currentChatId, false, msg);
+      return { chatId: currentChatId, ok: false, error: msg };
     }
   }
-  return { chatId, ok: false, error: 'Telegram document upload failed after retries' };
+  return { chatId: currentChatId, ok: false, error: 'Telegram document upload failed after retries' };
 }
 
 export async function sendTelegramDocument(
@@ -2379,6 +2414,13 @@ export async function discoverTelegramSubscribers(): Promise<{
     }
 
     const updates: any[] = Array.isArray(json.result) ? json.result : [];
+    const migratedOldIds = new Set<string>();
+    for (const u of updates) {
+      if (u?.message?.migrate_to_chat_id != null && u?.message?.chat?.id != null) {
+        migratedOldIds.add(String(u.message.chat.id));
+      }
+    }
+
     const seen = new Map<string, TelegramDiscoveredChat>();
     const knownSet = new Set([
       ...primaryChatIds.map((c) => c.toLowerCase()),
@@ -2396,6 +2438,7 @@ export async function discoverTelegramSubscribers(): Promise<{
         u?.callback_query?.message?.chat;
       if (!chat || chat.id == null) continue;
       const chatId = String(chat.id);
+      if (migratedOldIds.has(chatId)) continue;
       if (seen.has(chatId)) continue;
 
       const rawType = String(chat.type || 'private');
@@ -2498,11 +2541,21 @@ export async function verifyTelegramChatTarget(rawInput: string): Promise<
   const botHandle = botRef.replace(/^@/, '');
 
   try {
-    const res = await fetch(
-      `https://api.telegram.org/bot${encodeURIComponent(token)}/getChat?chat_id=${encodeURIComponent(normalized)}`,
-      { signal: AbortSignal.timeout(7000) }
-    );
-    const json: any = await res.json().catch(() => ({}));
+    const fetchChat = async (targetId: string) => {
+      const res = await fetch(
+        `https://api.telegram.org/bot${encodeURIComponent(token)}/getChat?chat_id=${encodeURIComponent(targetId)}`,
+        { signal: AbortSignal.timeout(7000) }
+      );
+      const json: any = await res.json().catch(() => ({}));
+      return { res, json };
+    };
+
+    let { res, json } = await fetchChat(normalized);
+    if ((!res.ok || !json?.ok) && json?.parameters?.migrate_to_chat_id != null) {
+      const migratedId = String(json.parameters.migrate_to_chat_id).trim();
+      ({ res, json } = await fetchChat(migratedId));
+    }
+
     if (res.ok && json?.ok && json.result) {
       const chat = json.result;
       const rawType = String(chat.type || 'private');
@@ -2523,6 +2576,13 @@ export async function verifyTelegramChatTarget(rawInput: string): Promise<
 
     const rawErr = String(json?.description || `Telegram HTTP ${res.status}`);
     const lower = rawErr.toLowerCase();
+    if (lower.includes('upgraded to a supergroup')) {
+      return {
+        ok: false,
+        error:
+          'This group was upgraded to a Supergroup, so its old Chat ID no longer works. Send a quick message inside the group, click "Detect Users Who Messaged Bot", and add the new -100... ID.',
+      };
+    }
     if (lower.includes('chat not found') || res.status === 400) {
       if (normalized.startsWith('@')) {
         return {
