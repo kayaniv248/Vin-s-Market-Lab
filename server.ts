@@ -41,6 +41,7 @@ import {
   discoverTelegramSubscribers,
   ensureAlertsHydrated,
   getAlertsState,
+  getLiveZoneChartPreview,
   getPostMarketAudit,
   getPostMarketPreviewImage,
   getPrimaryEnvChatIds,
@@ -909,6 +910,7 @@ async function startServer() {
       autoOptionSignals: typeof body.autoOptionSignals === 'boolean' ? body.autoOptionSignals : undefined,
       autoOrbVwap: typeof body.autoOrbVwap === 'boolean' ? body.autoOrbVwap : undefined,
       autoDemandSupply: typeof body.autoDemandSupply === 'boolean' ? body.autoDemandSupply : undefined,
+      requireDsZoneAnchor: typeof body.requireDsZoneAnchor === 'boolean' ? body.requireDsZoneAnchor : undefined,
       demandSupplyMinScore: typeof body.demandSupplyMinScore === 'number' ? body.demandSupplyMinScore : undefined,
       preMarketBattlePlan: typeof body.preMarketBattlePlan === 'boolean' ? body.preMarketBattlePlan : undefined,
       preMarketBattlePlanTime: typeof body.preMarketBattlePlanTime === 'string' ? body.preMarketBattlePlanTime : undefined,
@@ -947,6 +949,22 @@ async function startServer() {
       res.json({ alerts: all, total: all.length });
     } catch (err: any) {
       res.status(502).json({ error: err?.message || 'Failed to load alert history' });
+    }
+  });
+
+  // Live Demand/Supply zone candlestick chart PNG preview (same renderer used in Telegram stock alerts)
+  app.get('/api/alerts/zone-chart', requireAccessWhenLocked, async (req, res) => {
+    const rawSym = String(req.query.sym || '').trim().toUpperCase().replace(/[^A-Z0-9._&-]/g, '');
+    if (!rawSym) return res.status(400).json({ error: 'Missing sym query param' });
+    const side = String(req.query.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+    try {
+      const png = await getLiveZoneChartPreview(rawSym, side);
+      if (!png) return res.status(404).json({ error: `No active zone chart available for ${rawSym}` });
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(png);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to render zone chart' });
     }
   });
 

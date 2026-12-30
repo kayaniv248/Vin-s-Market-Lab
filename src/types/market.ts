@@ -505,6 +505,7 @@ export interface AlertScannerConfig {
   autoOrbVwap: boolean;
   autoDemandSupply: boolean;
   demandSupplyMinScore: number;
+  requireDsZoneAnchor?: boolean;
   preMarketBattlePlan: boolean;
   preMarketBattlePlanTime: string;
   morningTokenCheck: boolean;

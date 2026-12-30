@@ -5,7 +5,9 @@ import type {
   AlertScannerConfig,
   AlertSide,
   AlertsStateResponse,
+  Candle,
   CustomAlertRule,
+  DemandSupplyZone,
   TelegramDeliveryType,
   TelegramDiscoveredChat,
   TelegramLogCategory,
@@ -19,6 +21,7 @@ import { getOptionChain } from './options.ts';
 import { buildLevelsAndEconomics, computeDaysToExpiry, FALLBACK_FNO_LOTS, getOptionBuySellSignals } from './optionSignals.ts';
 import { evaluateOrbForStock, fetchSession5mBars, getOrbBreakoutScan } from './orb.ts';
 import { calcAtr, detectDemandSupplyZones } from './smc.ts';
+import { renderZoneAlertChartPng } from './zoneChartImage.ts';
 import {
   clearAlertJournal,
   flushPendingJournalDbWrites,
@@ -88,6 +91,7 @@ const config: AlertScannerConfig = {
   autoOrbVwap: true,
   autoDemandSupply: true,
   demandSupplyMinScore: 70,
+  requireDsZoneAnchor: true,
   preMarketBattlePlan: true,
   preMarketBattlePlanTime: '08:55',
   morningTokenCheck: true,
@@ -103,13 +107,27 @@ const config: AlertScannerConfig = {
   ...getPersistedAlertOverrides(),
 };
 
+const INDEX_SYMBOLS = new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX']);
+function isIndexSymbol(sym: string): boolean {
+  return INDEX_SYMBOLS.has((sym || '').trim().toUpperCase());
+}
+
 const lastOptionPcr = new Map<string, number>();
 let lastDsZoneScanAt = 0;
+let dsPrewarmRunning = false;
 const DS_ZONE_SCAN_INTERVAL_MS = 5 * 60 * 1000; // Re-evaluate daily D&S zones every 5 min during market hours
-const DS_ZONE_MEMO_TTL_MS = 30 * 60 * 1000;
+const DS_ZONE_MEMO_TTL_MS = 45 * 60 * 1000;
+const DS_ZONE_MEMO_MAX = 300;
 const dsZoneMemo = new Map<
   string,
-  { ts: number; lastBarTime: number; lastBarClose: number; lastAtr: number; zones: ReturnType<typeof detectDemandSupplyZones> }
+  {
+    ts: number;
+    lastBarTime: number;
+    lastBarClose: number;
+    lastAtr: number;
+    zones: ReturnType<typeof detectDemandSupplyZones>;
+    candles: Candle[];
+  }
 >();
 
 interface GapZoneWatchItem {
@@ -134,34 +152,106 @@ let gapZoneWatchlist: GapZoneWatchItem[] = [];
 const EARLY_GAP_ZONE_DAILY_CAP = 3;
 
 async function getCachedDailyDsZones(sym: string, fallbackLtp: number) {
-  const { candles } = await fetchCandles(sym, '1d');
+  const normSym = sym.toUpperCase();
+  const cachedFast = dsZoneMemo.get(normSym);
+  const nowTs = Date.now();
+  // Fast RAM path (sub-millisecond) for live secondary DZ/SZ checks
+  if (cachedFast && nowTs - cachedFast.ts < DS_ZONE_MEMO_TTL_MS && cachedFast.candles.length >= 30) {
+    return { lastAtr: cachedFast.lastAtr, zones: cachedFast.zones, candles: cachedFast.candles };
+  }
+  const { candles } = await fetchCandles(normSym, '1d');
   if (candles.length < 30) return null;
   const lastBar = candles[candles.length - 1];
-  const nowTs = Date.now();
-  const cachedZone = dsZoneMemo.get(sym);
   if (
-    cachedZone &&
-    nowTs - cachedZone.ts < DS_ZONE_MEMO_TTL_MS &&
-    cachedZone.lastBarTime === lastBar.time &&
-    cachedZone.lastBarClose === lastBar.close
+    cachedFast &&
+    cachedFast.lastBarTime === lastBar.time &&
+    cachedFast.lastBarClose === lastBar.close
   ) {
-    return { lastAtr: cachedZone.lastAtr, zones: cachedZone.zones };
+    cachedFast.ts = nowTs;
+    cachedFast.candles = candles;
+    return { lastAtr: cachedFast.lastAtr, zones: cachedFast.zones, candles };
   }
   const atrArr = calcAtr(candles, 14);
   const lastAtr = atrArr[atrArr.length - 1] || fallbackLtp * 0.015;
   const zones = detectDemandSupplyZones(candles, atrArr);
-  if (dsZoneMemo.size >= 150) {
+  if (dsZoneMemo.size >= DS_ZONE_MEMO_MAX) {
     const oldestKey = dsZoneMemo.keys().next().value;
     if (oldestKey) dsZoneMemo.delete(oldestKey);
   }
-  dsZoneMemo.set(sym, {
+  dsZoneMemo.set(normSym, {
     ts: nowTs,
     lastBarTime: lastBar.time,
     lastBarClose: lastBar.close,
     lastAtr,
     zones,
+    candles,
   });
-  return { lastAtr, zones };
+  return { lastAtr, zones, candles };
+}
+
+function findMatchingDsZone(
+  zones: DemandSupplyZone[],
+  dir: 'BUY' | 'SELL',
+  ltp: number,
+  high: number,
+  low: number,
+  open: number,
+  fromOpen: number,
+  minScore: number
+): DemandSupplyZone | null {
+  if (dir === 'BUY') {
+    if (!(fromOpen >= 0.2 || ltp >= open)) return null;
+    return (
+      zones
+        .filter(
+          (z) =>
+            z.type === 'demand' &&
+            (z.status === 'Fresh' || z.status === 'Tested') &&
+            z.score >= minScore &&
+            ltp >= z.distal &&
+            (ltp <= z.proximal * 1.015 ||
+              (low > 0 && low <= z.proximal && low >= z.distal * 0.995 && ltp <= z.proximal * 1.02))
+        )
+        .sort((a, b) => b.score - a.score)[0] || null
+    );
+  }
+  if (!(fromOpen <= -0.2 || ltp <= open)) return null;
+  return (
+    zones
+      .filter(
+        (z) =>
+          z.type === 'supply' &&
+          (z.status === 'Fresh' || z.status === 'Tested') &&
+          z.score >= minScore &&
+          ltp <= z.distal &&
+          (ltp >= z.proximal * 0.985 ||
+            (high > 0 && high >= z.proximal && high <= z.distal * 1.005 && ltp >= z.proximal * 0.98))
+      )
+      .sort((a, b) => b.score - a.score)[0] || null
+  );
+}
+
+async function prewarmDsZonesInBackground(): Promise<void> {
+  if (dsPrewarmRunning) return;
+  dsPrewarmRunning = true;
+  try {
+    const sm = await getSmartMoneySnapshot().catch(() => null);
+    if (!sm || !sm.stocks.length) return;
+    const candidates = sm.stocks.filter((s) => s.ltp > 0 && !isIndexSymbol(s.sym)).slice(0, 120);
+    for (let i = 0; i < candidates.length; i += 5) {
+      const batch = candidates.slice(i, i + 5);
+      await Promise.all(
+        batch.map((s) =>
+          dsZoneMemo.has(s.sym.toUpperCase())
+            ? Promise.resolve()
+            : getCachedDailyDsZones(s.sym, s.ltp).catch(() => null)
+        )
+      );
+      await new Promise((r) => setTimeout(r, 900));
+    }
+  } finally {
+    dsPrewarmRunning = false;
+  }
 }
 
 async function buildAndStoreGapZoneWatchlist(options?: { force?: boolean }): Promise<GapZoneWatchItem[]> {
@@ -1336,7 +1426,14 @@ function isWithinConfluenceWindow(a: TriggeredAlert, refTimeMs: number): boolean
 
 type ConfluenceResult = {
   allow: boolean;
-  reason: 'conflict' | 'below_threshold' | 'already_sent_a' | 'already_sent_aplus' | 'confluence_met' | 'upgrade_aplus';
+  reason:
+    | 'conflict'
+    | 'below_threshold'
+    | 'missing_ds_zone'
+    | 'already_sent_a'
+    | 'already_sent_aplus'
+    | 'confluence_met'
+    | 'upgrade_aplus';
   score: number;
   ruleCount: number;
   grade: ConfluenceGrade;
@@ -1383,6 +1480,12 @@ function evaluateTelegramConfluence(
 
   if (buyCats.size > 0 && sellCats.size > 0) {
     return { allow: false, reason: 'conflict', score, ruleCount, grade, confluenceKey, sameDirCats: sameCats, activeSameDir };
+  }
+
+  // Stocks-only DZ/SZ Anchor Mode: require DS_ZONE + at least 1 agreeing rule from the other 5 (indices exempt)
+  const needDsAnchor = Boolean(config.requireDsZoneAnchor) && !isIndexSymbol(normSym);
+  if (needDsAnchor && !sameCats.has('DS_ZONE')) {
+    return { allow: false, reason: 'missing_ds_zone', score, ruleCount, grade, confluenceKey, sameDirCats: sameCats, activeSameDir };
   }
 
   if (ruleCount < 2 || score < 3) {
@@ -1435,7 +1538,8 @@ function dispatchTelegramDraft3Ticket(
   confluenceScoreLine: string | null,
   confluenceKeyToCommit: string | null,
   prevConfluenceTier: ConfluenceGrade | undefined,
-  tgMeta?: { dte?: number; timeStopMin?: number | null; oneLotCapital?: number }
+  tgMeta?: { dte?: number; timeStopMin?: number | null; oneLotCapital?: number },
+  chartMeta?: { matchedRules?: string[]; zone?: DemandSupplyZone | null; candles?: Candle[] }
 ): void {
   const isOpt = item.instrumentType === 'INDEX_OPT' || item.instrumentType === 'STOCK_OPT';
   const displayLabel = item.contractLabel || item.sym;
@@ -1501,30 +1605,68 @@ function dispatchTelegramDraft3Ticket(
       ? 'CUSTOM_ALERT'
       : 'TRADE_ALERT';
 
+  const logMeta: TelegramLogMeta = {
+    category: logCat,
+    symbol: item.sym,
+    contractLabel: displayLabel,
+    title: `${item.side} ${displayLabel} · ${item.title}`.slice(0, 140),
+    relatedAlertId: item.id,
+  };
+
   pendingTgIds.add(item.id);
-  enqueueTelegramAlertMessage(
-    msg,
-    (sent) => {
-      pendingTgIds.delete(item.id);
-      if (sent.ok) {
-        item.telegramSent = true;
-        updateJournalTelegramSent([item.id], true);
-      } else if (confluenceKeyToCommit) {
-        if (prevConfluenceTier) {
-          sentConfluenceTier.set(confluenceKeyToCommit, prevConfluenceTier);
-        } else {
-          sentConfluenceTier.delete(confluenceKeyToCommit);
-        }
+  const finishDelivery = (ok: boolean) => {
+    pendingTgIds.delete(item.id);
+    if (ok) {
+      item.telegramSent = true;
+      updateJournalTelegramSent([item.id], true);
+    } else if (confluenceKeyToCommit) {
+      if (prevConfluenceTier) {
+        sentConfluenceTier.set(confluenceKeyToCommit, prevConfluenceTier);
+      } else {
+        sentConfluenceTier.delete(confluenceKeyToCommit);
       }
-    },
-    {
-      category: logCat,
-      symbol: item.sym,
-      contractLabel: displayLabel,
-      title: `${item.side} ${displayLabel} · ${item.title}`.slice(0, 140),
-      relatedAlertId: item.id,
     }
-  );
+  };
+
+  const canAttachZoneChart =
+    !item.isExitAlert &&
+    item.category !== 'CUSTOM' &&
+    !isIndexSymbol(item.sym) &&
+    Boolean(chartMeta?.zone) &&
+    Boolean(chartMeta?.candles && chartMeta.candles.length >= 10);
+
+  if (canAttachZoneChart && chartMeta?.zone && chartMeta?.candles) {
+    try {
+      const png = renderZoneAlertChartPng({
+        sym: item.sym,
+        side: item.side,
+        candles: chartMeta.candles,
+        zone: chartMeta.zone,
+        entryPrice: entry,
+        stopLoss: item.stopLoss,
+        target1: item.target1,
+        target2: item.target2,
+        scoreLine: confluenceScoreLine,
+        matchedRules: chartMeta.matchedRules,
+        contractLabel: displayLabel,
+      });
+      if (png && png.length > 0) {
+        sendTelegramPhoto(png, msg, {
+          filename: `${item.sym.toLowerCase().replace(/[^a-z0-9_-]/g, '')}-zone-alert.png`,
+          logMeta,
+        })
+          .then((res) => finishDelivery(Boolean(res.ok)))
+          .catch(() => {
+            enqueueTelegramAlertMessage(msg, (sent) => finishDelivery(sent.ok), logMeta);
+          });
+        return;
+      }
+    } catch {
+      // Seamless fallback to text ticket below
+    }
+  }
+
+  enqueueTelegramAlertMessage(msg, (sent) => finishDelivery(sent.ok), logMeta);
 }
 
 async function emitAlert(
@@ -1585,6 +1727,7 @@ async function emitAlert(
     let confluenceKeyToCommit: string | null = null;
     let prevConfluenceTier: ConfluenceGrade | undefined;
 
+    let chartMeta: { matchedRules?: string[]; zone?: DemandSupplyZone | null; candles?: Candle[] } | undefined;
     if (!bypassConfluence) {
       const dirBias = resolveDirectionalBias(payload);
       const cf = evaluateTelegramConfluence(sessionDate, payload.sym, dirBias, time);
@@ -1595,9 +1738,42 @@ async function emitAlert(
       confluenceKeyToCommit = cf.confluenceKey;
       prevConfluenceTier = cf.prevTier;
       sentConfluenceTier.set(cf.confluenceKey, cf.grade);
+
+      if (!isIndexSymbol(payload.sym)) {
+        const cached = dsZoneMemo.get(payload.sym.toUpperCase());
+        if (cached && cached.candles.length >= 10) {
+          const wantedType = dirBias === 'BUY' ? 'demand' : 'supply';
+          const refPx = payload.entryPrice && payload.entryPrice > 0 ? payload.entryPrice : payload.ltp;
+          const activeZones = cached.zones.filter(
+            (z) => z.type === wantedType && (z.status === 'Fresh' || z.status === 'Tested')
+          );
+          const matchedZone =
+            activeZones
+              .filter((z) =>
+                dirBias === 'BUY'
+                  ? refPx >= z.distal * 0.99 && refPx <= z.proximal * 1.03
+                  : refPx <= z.distal * 1.01 && refPx >= z.proximal * 0.97
+              )
+              .sort((a, b) => b.score - a.score)[0] ||
+            activeZones.sort((a, b) => b.score - a.score)[0] ||
+            null;
+          chartMeta = {
+            matchedRules: Array.from(cf.sameDirCats),
+            zone: matchedZone,
+            candles: cached.candles,
+          };
+        }
+      }
     }
 
-    dispatchTelegramDraft3Ticket(item, confluenceScoreLine, confluenceKeyToCommit, prevConfluenceTier, tgMeta);
+    dispatchTelegramDraft3Ticket(
+      item,
+      confluenceScoreLine,
+      confluenceKeyToCommit,
+      prevConfluenceTier,
+      tgMeta,
+      chartMeta
+    );
   }
 
   return item;
@@ -2471,28 +2647,31 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                 if (candles.length < 30) return null;
                 const lastBar = candles[candles.length - 1];
                 const nowTs = Date.now();
-                const cachedZone = dsZoneMemo.get(st.sym);
+                const normKey = st.sym.toUpperCase();
+                const cachedZone = dsZoneMemo.get(normKey);
                 if (
                   cachedZone &&
                   nowTs - cachedZone.ts < DS_ZONE_MEMO_TTL_MS &&
                   cachedZone.lastBarTime === lastBar.time &&
-                  cachedZone.lastBarClose === lastBar.close
+                  cachedZone.lastBarClose === lastBar.close &&
+                  cachedZone.candles.length >= 30
                 ) {
                   return { st, lastAtr: cachedZone.lastAtr, zones: cachedZone.zones };
                 }
                 const atrArr = calcAtr(candles, 14);
                 const lastAtr = atrArr[atrArr.length - 1] || st.ltp * 0.015;
                 const zones = detectDemandSupplyZones(candles, atrArr);
-                if (dsZoneMemo.size >= 150) {
+                if (dsZoneMemo.size >= DS_ZONE_MEMO_MAX) {
                   const oldestKey = dsZoneMemo.keys().next().value;
                   if (oldestKey) dsZoneMemo.delete(oldestKey);
                 }
-                dsZoneMemo.set(st.sym, {
+                dsZoneMemo.set(normKey, {
                   ts: nowTs,
                   lastBarTime: lastBar.time,
                   lastBarClose: lastBar.close,
                   lastAtr,
                   zones,
+                  candles,
                 });
                 return { st, lastAtr, zones };
               } catch {
@@ -2830,56 +3009,49 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
             }
           }
 
-          // 8d. DS_ZONE (single stock directly — bypasses top-40 & 5-minute throttle)
-          if (!haveCats.has('DS_ZONE') && fullTick && config.autoDemandSupply) {
+          // 8d. DS_ZONE (sub-second secondary check using pre-warmed RAM cache; bypasses top-40 & 5m throttle)
+          let matchedZoneForChart: DemandSupplyZone | null = null;
+          let candlesForChart: Candle[] | undefined;
+          if (fullTick && config.autoDemandSupply && (!isIndexSymbol(sym) || !config.requireDsZoneAnchor)) {
             try {
-              const { candles } = await fetchCandles(sym, '1d');
-              if (candles.length >= 30) {
-                const lastBar = candles[candles.length - 1];
-                const nowTs = Date.now();
-                let cachedZone = dsZoneMemo.get(sym);
-                if (
-                  !cachedZone ||
-                  nowTs - cachedZone.ts >= DS_ZONE_MEMO_TTL_MS ||
-                  cachedZone.lastBarTime !== lastBar.time ||
-                  cachedZone.lastBarClose !== lastBar.close
-                ) {
-                  const atrArr = calcAtr(candles, 14);
-                  const lastAtr = atrArr[atrArr.length - 1] || st.ltp * 0.015;
-                  const zones = detectDemandSupplyZones(candles, atrArr);
-                  if (dsZoneMemo.size >= 150) {
-                    const oldestKey = dsZoneMemo.keys().next().value;
-                    if (oldestKey) dsZoneMemo.delete(oldestKey);
-                  }
-                  cachedZone = { ts: nowTs, lastBarTime: lastBar.time, lastBarClose: lastBar.close, lastAtr, zones };
-                  dsZoneMemo.set(sym, cachedZone);
-                }
-
-                if (dir === 'BUY') {
-                  const demandHit = cachedZone.zones
-                    .filter(
-                      (z) =>
-                        z.type === 'demand' &&
-                        (z.status === 'Fresh' || z.status === 'Tested') &&
-                        z.score >= minDsScore &&
-                        st.ltp >= z.distal &&
-                        (st.ltp <= z.proximal * 1.015 || (st.low > 0 && st.low <= z.proximal && st.low >= z.distal * 0.995 && st.ltp <= z.proximal * 1.02))
-                    )
-                    .sort((a, b) => b.score - a.score)[0];
-                  if (demandHit && (st.fromOpen >= 0.2 || fullTick.ltp >= fullTick.open)) {
-                    const sl = Math.round((demandHit.distal - cachedZone.lastAtr * 0.25) * 100) / 100;
-                    const risk = st.ltp - sl;
+              const dsRes = await getCachedDailyDsZones(sym, st.ltp);
+              if (dsRes) {
+                candlesForChart = dsRes.candles;
+                const hit = findMatchingDsZone(
+                  dsRes.zones,
+                  dir,
+                  st.ltp,
+                  st.high,
+                  st.low,
+                  fullTick.open,
+                  st.fromOpen,
+                  minDsScore
+                );
+                if (hit) {
+                  matchedZoneForChart = hit;
+                  if (!haveCats.has('DS_ZONE')) {
+                    const sl =
+                      dir === 'BUY'
+                        ? Math.round((hit.distal - dsRes.lastAtr * 0.25) * 100) / 100
+                        : Math.round((hit.distal + dsRes.lastAtr * 0.25) * 100) / 100;
+                    const risk = dir === 'BUY' ? st.ltp - sl : sl - st.ltp;
                     if (risk > 0 && risk / st.ltp <= 0.07) {
                       const c = await emitAlert(
-                        `dszone:BUY:${sym}`,
+                        `dszone:${dir}:${sym}`,
                         {
                           sym,
                           name: st.name,
                           sector: st.sector,
-                          side: 'BUY',
+                          side: dir,
                           category: 'DS_ZONE',
-                          title: `Strong Demand Zone (${demandHit.score}/100 · ${demandHit.grade})`,
-                          detail: `Zone ₹${demandHit.distal.toFixed(2)}–₹${demandHit.proximal.toFixed(2)} · ${demandHit.status} · R:R 1:1.5 / 1:2.5`,
+                          title:
+                            dir === 'BUY'
+                              ? `Strong Demand Zone (${hit.score}/100 · ${hit.grade})`
+                              : `Strong Supply Zone (${hit.score}/100 · ${hit.grade})`,
+                          detail:
+                            dir === 'BUY'
+                              ? `Zone ₹${hit.distal.toFixed(2)}–₹${hit.proximal.toFixed(2)} · ${hit.status} · R:R 1:1.5 / 1:2.5`
+                              : `Zone ₹${hit.proximal.toFixed(2)}–₹${hit.distal.toFixed(2)} · ${hit.status} · R:R 1:1.5 / 1:2.5`,
                           ltp: st.ltp,
                           pct: st.pct,
                           fromOpen: st.fromOpen,
@@ -2888,54 +3060,8 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                           contractLabel: sym,
                           entryPrice: st.ltp,
                           stopLoss: sl,
-                          target1: Math.round((st.ltp + risk * 1.5) * 100) / 100,
-                          target2: Math.round((st.ltp + risk * 2.5) * 100) / 100,
-                          lotSize: resolveLot(sym, st.ltp),
-                        },
-                        false,
-                        true
-                      );
-                      if (c) {
-                        newlyAdded.push(c);
-                        newAlerts.push(c);
-                      }
-                    }
-                  }
-                } else {
-                  const supplyHit = cachedZone.zones
-                    .filter(
-                      (z) =>
-                        z.type === 'supply' &&
-                        (z.status === 'Fresh' || z.status === 'Tested') &&
-                        z.score >= minDsScore &&
-                        st.ltp <= z.distal &&
-                        (st.ltp >= z.proximal * 0.985 || (st.high > 0 && st.high >= z.proximal && st.high <= z.distal * 1.005 && st.ltp >= z.proximal * 0.98))
-                    )
-                    .sort((a, b) => b.score - a.score)[0];
-                  if (supplyHit && (st.fromOpen <= -0.2 || fullTick.ltp <= fullTick.open)) {
-                    const sl = Math.round((supplyHit.distal + cachedZone.lastAtr * 0.25) * 100) / 100;
-                    const risk = sl - st.ltp;
-                    if (risk > 0 && risk / st.ltp <= 0.07) {
-                      const c = await emitAlert(
-                        `dszone:SELL:${sym}`,
-                        {
-                          sym,
-                          name: st.name,
-                          sector: st.sector,
-                          side: 'SELL',
-                          category: 'DS_ZONE',
-                          title: `Strong Supply Zone (${supplyHit.score}/100 · ${supplyHit.grade})`,
-                          detail: `Zone ₹${supplyHit.proximal.toFixed(2)}–₹${supplyHit.distal.toFixed(2)} · ${supplyHit.status} · R:R 1:1.5 / 1:2.5`,
-                          ltp: st.ltp,
-                          pct: st.pct,
-                          fromOpen: st.fromOpen,
-                          source: sm.source,
-                          instrumentType: 'EQUITY',
-                          contractLabel: sym,
-                          entryPrice: st.ltp,
-                          stopLoss: sl,
-                          target1: Math.round((st.ltp - risk * 1.5) * 100) / 100,
-                          target2: Math.round((st.ltp - risk * 2.5) * 100) / 100,
+                          target1: Math.round((dir === 'BUY' ? st.ltp + risk * 1.5 : st.ltp - risk * 1.5) * 100) / 100,
+                          target2: Math.round((dir === 'BUY' ? st.ltp + risk * 2.5 : st.ltp - risk * 2.5) * 100) / 100,
                           lotSize: resolveLot(sym, st.ltp),
                         },
                         false,
@@ -3092,7 +3218,12 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
                     `Score: ${cfAfter.score} pts (${cfAfter.grade})`,
                     cfAfter.confluenceKey,
                     prevTier,
-                    foundMetaById.get(best.id)
+                    foundMetaById.get(best.id),
+                    {
+                      matchedRules: Array.from(cfAfter.sameDirCats),
+                      zone: matchedZoneForChart,
+                      candles: candlesForChart,
+                    }
                   );
                 }
               }
@@ -3108,15 +3239,62 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
   return { newAlerts };
 }
 
+export async function getLiveZoneChartPreview(
+  sym: string,
+  side: 'BUY' | 'SELL'
+): Promise<Buffer | null> {
+  const cleanSym = sym.trim().toUpperCase();
+  if (!cleanSym) return null;
+  const sm = await getSmartMoneySnapshot().catch(() => null);
+  const tick = sm?.stocks.find((s) => s.sym.toUpperCase() === cleanSym);
+  const ltp = tick?.ltp || 0;
+  const dsRes = await getCachedDailyDsZones(cleanSym, ltp || 100);
+  if (!dsRes || dsRes.candles.length < 15) return null;
+  const entry = ltp || dsRes.candles[dsRes.candles.length - 1].close;
+  const wantedType = side === 'BUY' ? 'demand' : 'supply';
+  const zone =
+    dsRes.zones
+      .filter((z) => z.type === wantedType && (z.status === 'Fresh' || z.status === 'Tested'))
+      .sort((a, b) => b.score - a.score)[0] ||
+    dsRes.zones.sort((a, b) => b.score - a.score)[0];
+  if (!zone) return null;
+  const sl =
+    side === 'BUY'
+      ? Math.round((zone.distal - dsRes.lastAtr * 0.25) * 100) / 100
+      : Math.round((zone.distal + dsRes.lastAtr * 0.25) * 100) / 100;
+  const risk = Math.max(0.05, Math.abs(entry - sl));
+  const t1 = Math.round((side === 'BUY' ? entry + risk * 1.5 : entry - risk * 1.5) * 100) / 100;
+  const t2 = Math.round((side === 'BUY' ? entry + risk * 2.5 : entry - risk * 2.5) * 100) / 100;
+  return renderZoneAlertChartPng({
+    sym: cleanSym,
+    side,
+    candles: dsRes.candles,
+    zone,
+    entryPrice: entry,
+    stopLoss: sl,
+    target1: t1,
+    target2: t2,
+    scoreLine: 'LIVE PREVIEW',
+    matchedRules: ['DS_ZONE'],
+    contractLabel: cleanSym,
+  });
+}
+
 export function startAlertScanner() {
   if (scannerStarted) return;
   scannerStarted = true;
+  // Pre-warm daily Demand & Supply zones in background for sub-second instant checks
+  prewarmDsZonesInBackground().catch(() => {});
   setInterval(() => {
     const status = getMarketStatus();
     if (status === 'open') {
       runAlertScan().catch(() => {});
     }
   }, 10000);
+  // Refresh background zone cache every 45 min
+  setInterval(() => {
+    prewarmDsZonesInBackground().catch(() => {});
+  }, 45 * 60 * 1000);
 
   startMorningScheduler(
     () => ({
@@ -3363,6 +3541,7 @@ export function updateAlertConfig(patch: Partial<AlertScannerConfig>): AlertScan
   if (typeof patch.autoOptionSignals === 'boolean') config.autoOptionSignals = patch.autoOptionSignals;
   if (typeof patch.autoOrbVwap === 'boolean') config.autoOrbVwap = patch.autoOrbVwap;
   if (typeof patch.autoDemandSupply === 'boolean') config.autoDemandSupply = patch.autoDemandSupply;
+  if (typeof patch.requireDsZoneAnchor === 'boolean') config.requireDsZoneAnchor = patch.requireDsZoneAnchor;
   if (typeof patch.demandSupplyMinScore === 'number' && Number.isFinite(patch.demandSupplyMinScore)) {
     config.demandSupplyMinScore = Math.max(55, Math.min(95, Math.round(patch.demandSupplyMinScore)));
   }

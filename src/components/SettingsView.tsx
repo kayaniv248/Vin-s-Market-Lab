@@ -1586,9 +1586,17 @@ export function SettingsView({
                     title: 'Strong Demand & Supply Zone Stock Suggestions',
                     desc: 'Flags liquid stocks rejecting high-score Fresh/Tested daily Demand (BUY) or Supply (SELL) zones with ATR stop & 1:1.5 / 1:2.5 R:R targets.',
                   },
+                  {
+                    key: 'requireDsZoneAnchor',
+                    title: 'Require DZ/SZ Anchor (Stocks Only)',
+                    desc: 'When Active, stock Telegram alerts only fire when a Demand/Supply zone agrees with any of the other 5 rules, with a live zone chart attached. Indices are exempt.',
+                  },
                 ] as const
               ).map((item) => {
-                const enabled = Boolean(data.alertsConfig[item.key]);
+                const enabled =
+                  item.key === 'requireDsZoneAnchor'
+                    ? data.alertsConfig.requireDsZoneAnchor !== false
+                    : Boolean(data.alertsConfig[item.key]);
                 return (
                   <div key={item.key} className="flex items-center justify-between gap-3 py-3">
                     <div className="min-w-0 flex-1">
