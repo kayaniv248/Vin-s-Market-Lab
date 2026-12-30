@@ -186,6 +186,21 @@ export function StockDetailModal({
       },
       rightPriceScale: {
         borderColor: '#e5e9f0',
+        autoScale: true,
+      },
+      handleScroll: {
+        vertTouchDrag: false,
+        horzTouchDrag: true,
+        mouseWheel: true,
+        pressedMouseMove: true,
+      },
+      handleScale: {
+        axisPressedMouseMove: {
+          time: true,
+          price: false,
+        },
+        mouseWheel: true,
+        pinch: true,
       },
       timeScale: {
         borderColor: '#e5e9f0',

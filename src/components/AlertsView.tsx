@@ -1,11 +1,12 @@
 import { useState } from 'react';
-import { BellRing, ClipboardCheck, FileBarChart2, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { AlertTriangle, BellRing, ClipboardCheck, FileBarChart2, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { AlertCondition, AlertSide, AlertsStateResponse, SmartMoneySnapshot } from '../types/market';
 import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtInr, fmtPct, moveTone } from '../utils/format';
 import { playAlertChime } from '../utils/sound';
 import { PostMarketAnalysisPanel } from './PostMarketAnalysisPanel';
 import { ReportsPanel } from './ReportsPanel';
+import { WhyLossPanel } from './WhyLossPanel';
 
 interface AlertsViewProps {
   alertsState: AlertsStateResponse | null;
@@ -32,7 +33,7 @@ export function AlertsView({
   onStateChange,
   onSelectSymbol,
 }: AlertsViewProps) {
-  const [viewMode, setViewMode] = useState<'live' | 'postmarket' | 'reports'>('live');
+  const [viewMode, setViewMode] = useState<'live' | 'postmarket' | 'whyloss' | 'reports'>('live');
   const [dayFilter, setDayFilter] = useState<'today' | 'all'>('today');
   const [filterSide, setFilterSide] = useState<'ALL' | 'BUY' | 'SELL' | 'OPTIONS' | 'ZONES'>('ALL');
   const [symInput, setSymInput] = useState('');
@@ -158,6 +159,16 @@ export function AlertsView({
             </button>
             <button
               type="button"
+              onClick={() => setViewMode('whyloss')}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'whyloss' ? 'bg-[#c93348] text-white' : 'text-[#525b6e] hover:text-[#c93348]'
+              }`}
+            >
+              <AlertTriangle className="h-3.5 w-3.5" />
+              Why Loss
+            </button>
+            <button
+              type="button"
               onClick={() => setViewMode('reports')}
               className={`inline-flex min-h-[36px] items-center gap-1.5 rounded px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'reports' ? 'bg-[#141a26] text-white' : 'text-[#525b6e] hover:text-[#141a26]'
@@ -181,6 +192,13 @@ export function AlertsView({
 
       {viewMode === 'postmarket' ? (
         <PostMarketAnalysisPanel
+          onSelectSymbol={onSelectSymbol}
+          totalAlertsCount={totalAlertsCount}
+          sentAlertsCount={sentAlertsCount}
+        />
+      ) : viewMode === 'whyloss' ? (
+        <WhyLossPanel
+          alerts={alertsState?.alerts || []}
           onSelectSymbol={onSelectSymbol}
           totalAlertsCount={totalAlertsCount}
           sentAlertsCount={sentAlertsCount}

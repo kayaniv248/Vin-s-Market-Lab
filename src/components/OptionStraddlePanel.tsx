@@ -172,6 +172,21 @@ export function OptionStraddlePanel({
       },
       rightPriceScale: {
         borderColor: '#e5e9f0',
+        autoScale: true,
+      },
+      handleScroll: {
+        vertTouchDrag: false,
+        horzTouchDrag: true,
+        mouseWheel: true,
+        pressedMouseMove: true,
+      },
+      handleScale: {
+        axisPressedMouseMove: {
+          time: true,
+          price: false,
+        },
+        mouseWheel: true,
+        pinch: true,
       },
       timeScale: {
         borderColor: '#e5e9f0',
@@ -246,8 +261,10 @@ export function OptionStraddlePanel({
 
     const ro = new ResizeObserver(() => {
       if (!chartRef.current || !chartHostRef.current) return;
+      const w = chartHostRef.current.clientWidth;
+      if (w <= 0) return;
       chartRef.current.applyOptions({
-        width: chartHostRef.current.clientWidth,
+        width: w,
         height: chartHostRef.current.clientHeight || 290,
       });
     });

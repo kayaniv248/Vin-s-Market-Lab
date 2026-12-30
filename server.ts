@@ -60,6 +60,7 @@ import {
   updateAlertConfig,
   verifyTelegramChatTarget,
 } from './server/alerts.ts';
+import { getJournalAlerts } from './server/postMarket.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import { getOrCreateUser } from './src/db/users.ts';
 import {
@@ -923,6 +924,30 @@ async function startServer() {
       thresholdPct: typeof body.thresholdPct === 'number' ? body.thresholdPct : undefined,
     });
     res.json({ config: updated, state: getAlertsState() });
+  });
+
+  // Full alert journal history for deep in-app "Why Loss" step-by-step timeline (read-only)
+  app.get('/api/alerts/history', requireAccessWhenLocked, async (req, res) => {
+    const scope = req.query.scope === 'all' ? 'all' : 'today';
+    try {
+      await ensureAlertsHydrated();
+      const all = getJournalAlerts();
+      if (scope === 'today') {
+        const todayIst = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+        const filtered = all.filter((a) => {
+          if (a.sessionDate) return a.sessionDate === todayIst;
+          const ts = Date.parse(a.time);
+          if (Number.isNaN(ts)) return false;
+          return new Date(ts + 5.5 * 3600 * 1000).toISOString().slice(0, 10) === todayIst;
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        return res.json({ alerts: filtered, total: filtered.length });
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ alerts: all, total: all.length });
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to load alert history' });
+    }
   });
 
   // Post-Market 1-Lot Re-Analysis of Sent Alerts / Notifications
