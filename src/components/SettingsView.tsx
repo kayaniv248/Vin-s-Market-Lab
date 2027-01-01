@@ -545,15 +545,14 @@ export function SettingsView({
         body: JSON.stringify({ delivery: postMarketDelivery }),
       });
       const json = await res.json().catch(() => ({}));
-      const countLabel =
-        json.imagesSent && json.totalImages
-          ? `Sent 1 Summary + ${Math.max(0, json.imagesSent - 1)} stock images (${json.imagesSent}/${json.totalImages} delivered) to Telegram.`
-          : 'Complete Post-Market 1-Lot Summary & Stock Images pushed to Telegram.';
+      const countLabel = json.whyLossSent
+        ? 'Post-Market 1-Lot text summary + Why Loss brief sent to Telegram.'
+        : 'Post-Market 1-Lot text summary report sent to Telegram.';
       setTgResult({
         ok: Boolean(res.ok && json.ok),
         botUsername: data?.telegram.botUsername || null,
         botName: null,
-        message: res.ok && json.ok ? countLabel : json.error || 'Could not send Post-Market images.',
+        message: res.ok && json.ok ? countLabel : json.error || 'Could not send Post-Market report.',
         checkedAt: new Date().toISOString(),
       });
     } catch (err: any) {
@@ -1280,7 +1279,7 @@ export function SettingsView({
                   className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-md bg-[#141a26] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60"
                 >
                   <Send className="h-3.5 w-3.5" />
-                  {sendingPostMarket ? 'Sending Post-Market Images…' : 'Push Post-Market Images to Telegram'}
+                  {sendingPostMarket ? 'Sending Post-Market Report…' : 'Push Post-Market Report to Telegram'}
                 </button>
                 <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5 shrink-0">
                   {([
@@ -1586,17 +1585,9 @@ export function SettingsView({
                     title: 'Strong Demand & Supply Zone Stock Suggestions',
                     desc: 'Flags liquid stocks rejecting high-score Fresh/Tested daily Demand (BUY) or Supply (SELL) zones with ATR stop & 1:1.5 / 1:2.5 R:R targets.',
                   },
-                  {
-                    key: 'requireDsZoneAnchor',
-                    title: 'Require DZ/SZ Anchor (Stocks Only)',
-                    desc: 'When Active, stock Telegram alerts only fire when a Demand/Supply zone agrees with any of the other 5 rules, with a live zone chart attached. Indices are exempt.',
-                  },
                 ] as const
               ).map((item) => {
-                const enabled =
-                  item.key === 'requireDsZoneAnchor'
-                    ? data.alertsConfig.requireDsZoneAnchor !== false
-                    : Boolean(data.alertsConfig[item.key]);
+                const enabled = Boolean(data.alertsConfig[item.key]);
                 return (
                   <div key={item.key} className="flex items-center justify-between gap-3 py-3">
                     <div className="min-w-0 flex-1">
@@ -1617,6 +1608,49 @@ export function SettingsView({
                   </div>
                 );
               })}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-3.5">
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-bold text-[#141a26]">Telegram Alert Mode</div>
+                  <p className="mt-0.5 text-[11px] text-[#6b7385]">
+                    {((data.alertsConfig.telegramAlertMode || 'ALL_RULES') === 'ALL_RULES' &&
+                      'All rule alerts send straight to Telegram (single rule allowed, 30-min cooldown per symbol + rule). Live zone chart attaches whenever available.') ||
+                      (data.alertsConfig.telegramAlertMode === 'DZ_SZ_ANCHOR' &&
+                        'Stocks send only when a Demand/Supply zone agrees with any of the other 5 rules (live zone chart attached). Indices are exempt.') ||
+                      'Requires 2+ agreeing rules (Score ≥ 3 pts) and blocks conflicting BUY/SELL signals.'}
+                  </p>
+                </div>
+                <div className="flex items-center rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-0.5">
+                  {(
+                    [
+                      { id: 'ALL_RULES', label: 'All Rules' },
+                      { id: 'DZ_SZ_ANCHOR', label: 'DZ/SZ + 1' },
+                      { id: 'CONFLUENCE', label: 'Confluence' },
+                    ] as const
+                  ).map((m) => {
+                    const active = (data.alertsConfig.telegramAlertMode || 'ALL_RULES') === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() =>
+                          updateAlertPrefs({
+                            telegramAlertMode: m.id,
+                            requireDsZoneAnchor: m.id === 'DZ_SZ_ANCHOR',
+                          })
+                        }
+                        className={`min-h-[36px] rounded px-3 text-xs font-semibold whitespace-nowrap shrink-0 ${
+                          active
+                            ? 'bg-[#141a26] text-white'
+                            : 'text-[#525b6e] hover:text-[#141a26]'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-3.5">
                 <div>
@@ -1707,8 +1741,8 @@ export function SettingsView({
                     key: 'postMarketReport',
                     timeKey: 'postMarketReportTime',
                     defaultTime: '16:00',
-                    title: 'Post-Market 1-Lot Images (Summary + Stocks)',
-                    desc: 'Audits every recommended Stock & Option on 1 lot with SL, T1 & T2 hit times and sends full image cards.',
+                    title: 'Post-Market 1-Lot Report + Why Loss Brief',
+                    desc: 'Audits every recommended Stock & Option on 1 lot and sends a clean text summary plus the Why Loss brief (no image cards).',
                   },
                   {
                     key: 'tomorrowOutlook',

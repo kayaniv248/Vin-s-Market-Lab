@@ -90,6 +90,17 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [authPrompt, setAuthPrompt] = useState<{ open: boolean; reason?: string }>({ open: false });
 
+  // Pause background polling when tab/app is hidden to save mobile data and server CPU
+  const [isPageVisible, setIsPageVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : !document.hidden
+  );
+
+  useEffect(() => {
+    const onVisibility = () => setIsPageVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
   const refreshAuthStatus = useCallback(() => {
     setAuthError(null);
     fetchAuthStatus()
@@ -192,23 +203,25 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!authBooted || dataBlockedByLock) return;
+    if (!authBooted || dataBlockedByLock || !isPageVisible) return;
     loadSmartMoney();
-  }, [authBooted, dataBlockedByLock, loadSmartMoney]);
+  }, [authBooted, dataBlockedByLock, isPageVisible, loadSmartMoney]);
 
   useEffect(() => {
-    if (!authBooted || dataBlockedByLock) return;
+    if (!authBooted || dataBlockedByLock || !isPageVisible) return;
     loadAlerts();
     const id = window.setInterval(loadAlerts, 8000);
     return () => window.clearInterval(id);
-  }, [authBooted, dataBlockedByLock, loadAlerts]);
+  }, [authBooted, dataBlockedByLock, isPageVisible, loadAlerts]);
 
   useEffect(() => {
-    if (!authBooted || dataBlockedByLock) return;
-    const ms = smData?.source && smData.source !== 'yahoo' ? refreshSec * 1000 : 15000;
+    if (!authBooted || dataBlockedByLock || !isPageVisible) return;
+    const isSmartTabActive = tab === 'smart' || tab === 'alerts';
+    const baseMs = smData?.source && smData.source !== 'yahoo' ? refreshSec * 1000 : 15000;
+    const ms = isSmartTabActive ? baseMs : 30000;
     const id = window.setInterval(loadSmartMoney, ms);
     return () => window.clearInterval(id);
-  }, [authBooted, dataBlockedByLock, loadSmartMoney, smData?.source, refreshSec]);
+  }, [authBooted, dataBlockedByLock, isPageVisible, tab, loadSmartMoney, smData?.source, refreshSec]);
 
   useEffect(() => {
     if (!searchOpen || dataBlockedByLock) return;

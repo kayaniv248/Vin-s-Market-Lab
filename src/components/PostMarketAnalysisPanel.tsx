@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Clock,
-  Eye,
   MinusCircle,
   RefreshCw,
   RotateCcw,
@@ -12,7 +11,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { PostMarketAnalysisResponse, PostMarketOutcome, PostMarketTradeAudit } from '../types/market';
+import type { AlertCategory, PostMarketAnalysisResponse, PostMarketOutcome, PostMarketTradeAudit } from '../types/market';
 import { authFetch } from '../utils/auth';
 import { fmtAgo, fmtInr } from '../utils/format';
 
@@ -56,6 +55,37 @@ interface ComputedStockAvg {
   netPnl: number;
 }
 
+const CORE_RULES: AlertCategory[] = [
+  'DS_ZONE',
+  'ORB_VWAP',
+  'SWING_VCP',
+  'MOMENTUM',
+  'OPTION_OI',
+  'OPTION_SIGNAL',
+];
+
+const RULE_LABELS: Record<AlertCategory, string> = {
+  DS_ZONE: 'Demand & Supply Zone',
+  ORB_VWAP: '15m ORB / VWAP',
+  SWING_VCP: 'Swing VCP',
+  MOMENTUM: 'Momentum Surge',
+  OPTION_OI: 'Option Chain OI / PCR',
+  OPTION_SIGNAL: 'Option Signal (CE / PE)',
+  CUSTOM: 'Custom Price Alert',
+};
+
+interface RuleChartRow {
+  category: AlertCategory;
+  label: string;
+  total: number;
+  wins: number;
+  losses: number;
+  flat: number;
+  winRate: number;
+  netPnl: number;
+  status: 'Strong' | 'Mixed' | 'Low' | 'Pending' | 'No Trades';
+}
+
 export function PostMarketAnalysisPanel({
   onSelectSymbol,
   totalAlertsCount = 0,
@@ -65,16 +95,11 @@ export function PostMarketAnalysisPanel({
   const [deliveryFilter, setDeliveryFilter] = useState<'sent' | 'all'>('sent');
   const [instFilter, setInstFilter] = useState<'ALL' | 'EQUITY' | 'INDEX_OPT' | 'STOCK_OPT'>('ALL');
   const [outcomeFilter, setOutcomeFilter] = useState<'ALL' | 'SUCCEEDED' | 'FAILED' | 'FLAT'>('ALL');
+  const [ruleFilter, setRuleFilter] = useState<'ALL' | AlertCategory>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [data, setData] = useState<PostMarketAnalysisResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [showImagePreview, setShowImagePreview] = useState(false);
-  const [previewTarget, setPreviewTarget] = useState<'summary' | string>('summary');
-  const [previewNonce, setPreviewNonce] = useState(0);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
 
   const loadAnalysis = useCallback(
     async (targetScope: 'today' | 'all', targetDelivery: 'sent' | 'all', refreshOpen = false) => {
@@ -101,51 +126,12 @@ export function PostMarketAnalysisPanel({
     loadAnalysis(scope, deliveryFilter, false);
   }, [scope, deliveryFilter, totalAlertsCount, sentAlertsCount, loadAnalysis]);
 
-  useEffect(() => {
-    if (!showImagePreview || !data?.summary?.totalAlerts) {
-      setPreviewUrl(null);
-      setPreviewError(null);
-      return;
-    }
-    let cancelled = false;
-    let objectUrl: string | null = null;
-    const url =
-      previewTarget === 'summary'
-        ? `/api/postmarket/image?type=summary&delivery=${deliveryFilter}&v=${previewNonce}`
-        : `/api/postmarket/image?type=stock&label=${encodeURIComponent(previewTarget)}&delivery=${deliveryFilter}&v=${previewNonce}`;
-
-    setPreviewLoading(true);
-    setPreviewError(null);
-    authFetch(url)
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.blob();
-      })
-      .then((blob) => {
-        if (cancelled) return;
-        objectUrl = URL.createObjectURL(blob);
-        setPreviewUrl(objectUrl);
-      })
-      .catch((err: any) => {
-        if (cancelled) return;
-        setPreviewUrl(null);
-        setPreviewError(err?.message || 'Could not load image preview.');
-      })
-      .finally(() => {
-        if (!cancelled) setPreviewLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [showImagePreview, previewTarget, deliveryFilter, previewNonce, data?.summary?.totalAlerts]);
-
   const filteredTrades = useMemo(() => {
     if (!data) return [];
     const q = searchQuery.trim().toUpperCase();
     return data.trades.filter((t) => {
       if (instFilter !== 'ALL' && t.instrumentType !== instFilter) return false;
+      if (ruleFilter !== 'ALL' && t.category !== ruleFilter) return false;
       if (outcomeFilter === 'SUCCEEDED' && !isSucceededOutcome(t)) return false;
       if (outcomeFilter === 'FAILED' && !isFailedOutcome(t)) return false;
       if (outcomeFilter === 'FLAT' && (isSucceededOutcome(t) || isFailedOutcome(t))) return false;
@@ -154,7 +140,7 @@ export function PostMarketAnalysisPanel({
       }
       return true;
     });
-  }, [data, instFilter, outcomeFilter, searchQuery]);
+  }, [data, instFilter, ruleFilter, outcomeFilter, searchQuery]);
 
   // Compute live per-stock averages across consecutive rows of the same contractLabel
   const groupAverages = useMemo(() => {
@@ -196,18 +182,66 @@ export function PostMarketAnalysisPanel({
     return out;
   }, [filteredTrades]);
 
-  const uniqueContracts = useMemo(() => {
-    if (!data) return [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const t of data.trades) {
-      if (!seen.has(t.contractLabel)) {
-        seen.add(t.contractLabel);
-        out.push(t.contractLabel);
+  const ruleChartData = useMemo(() => {
+    const map = new Map<AlertCategory, { category: AlertCategory; total: number; wins: number; losses: number; flat: number; netPnl: number }>();
+    const ensure = (cat: AlertCategory) => {
+      let row = map.get(cat);
+      if (!row) {
+        row = { category: cat, total: 0, wins: 0, losses: 0, flat: 0, netPnl: 0 };
+        map.set(cat, row);
       }
+      return row;
+    };
+    for (const cat of CORE_RULES) ensure(cat);
+
+    const q = searchQuery.trim().toUpperCase();
+    for (const t of data?.trades || []) {
+      if (instFilter !== 'ALL' && t.instrumentType !== instFilter) continue;
+      if (q && !t.contractLabel.toUpperCase().includes(q) && !t.sym.toUpperCase().includes(q)) continue;
+      const r = ensure(t.category);
+      r.total += 1;
+      if (isSucceededOutcome(t)) r.wins += 1;
+      else if (isFailedOutcome(t)) r.losses += 1;
+      else r.flat += 1;
+      r.netPnl += t.oneLotPnl;
     }
-    return out;
-  }, [data]);
+
+    const rows: RuleChartRow[] = Array.from(map.values())
+      .map((r) => {
+        const decided = r.wins + r.losses;
+        const winRate = decided > 0 ? (r.wins / decided) * 100 : 0;
+        const status: RuleChartRow['status'] =
+          r.total === 0
+            ? 'No Trades'
+            : decided === 0
+              ? 'Pending'
+              : r.netPnl < 0 || winRate < 40
+                ? 'Low'
+                : r.netPnl > 0 && winRate >= 60
+                  ? 'Strong'
+                  : 'Mixed';
+        return {
+          category: r.category,
+          label: RULE_LABELS[r.category] || r.category,
+          total: r.total,
+          wins: r.wins,
+          losses: r.losses,
+          flat: r.flat,
+          winRate,
+          netPnl: r.netPnl,
+          status,
+        };
+      })
+      .sort((a, b) => {
+        if (a.total > 0 && b.total === 0) return -1;
+        if (a.total === 0 && b.total > 0) return 1;
+        if (b.netPnl !== a.netPnl) return b.netPnl - a.netPnl;
+        return a.label.localeCompare(b.label);
+      });
+
+    const maxCount = Math.max(1, ...rows.map((r) => Math.max(r.wins, r.losses, r.flat)));
+    return { rows, maxCount };
+  }, [data, instFilter, searchQuery]);
 
   const s = data?.summary;
 
@@ -243,91 +277,8 @@ export function PostMarketAnalysisPanel({
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               Refresh Open Trades
             </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setPreviewNonce((n) => n + 1);
-                setShowImagePreview((v) => !v);
-              }}
-              disabled={!s?.totalAlerts}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-md border border-[#d9dee6] bg-white px-3 text-xs font-semibold text-[#141a26] hover:border-[#141a26] disabled:opacity-50 whitespace-nowrap"
-            >
-              <Eye className="h-3.5 w-3.5" />
-              {showImagePreview ? 'Hide Image Preview' : 'Preview Images'}
-            </button>
           </div>
         </div>
-
-        {showImagePreview && s && s.totalAlerts > 0 && (
-          <div className="mt-3 border-t border-[#eef1f5] pt-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPreviewTarget('summary');
-                    setPreviewNonce((n) => n + 1);
-                  }}
-                  className={`min-h-[34px] rounded-md px-3 text-xs font-semibold ${
-                    previewTarget === 'summary'
-                      ? 'bg-[#141a26] text-white'
-                      : 'border border-[#d9dee6] bg-white text-[#141a26] hover:border-[#141a26]'
-                  }`}
-                >
-                  Image 1 · Summary Scorecard
-                </button>
-
-                <select
-                  aria-label="Preview individual stock image"
-                  value={previewTarget === 'summary' ? '' : previewTarget}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    if (v) {
-                      setPreviewTarget(v);
-                      setPreviewNonce((n) => n + 1);
-                    }
-                  }}
-                  className="min-h-[34px] rounded-md border border-[#d9dee6] bg-white px-2.5 text-xs font-semibold text-[#141a26]"
-                >
-                  <option value="">Inspect Stock Image ({uniqueContracts.length})…</option>
-                  {uniqueContracts.map((label, idx) => (
-                    <option key={label} value={label}>
-                      Image {idx + 2} · {label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShowImagePreview(false)}
-                aria-label="Close image preview"
-                className="inline-flex h-8 w-8 items-center justify-center rounded border border-[#d9dee6] text-[#6b7385] hover:text-[#141a26]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="overflow-x-auto rounded-md border border-[#d9dee6] bg-[#f4f6f9] p-2">
-              {previewLoading ? (
-                <div className="flex h-48 items-center justify-center text-xs text-[#6b7385]">
-                  Loading image preview…
-                </div>
-              ) : previewError ? (
-                <div className="flex h-32 items-center justify-center text-xs font-medium text-[#c93348]">
-                  {previewError}
-                </div>
-              ) : previewUrl ? (
-                <img
-                  src={previewUrl}
-                  alt={previewTarget === 'summary' ? 'Post-Market 1-Lot Summary PNG' : `${previewTarget} Post-Market Card PNG`}
-                  className="mx-auto block h-auto max-w-full rounded"
-                />
-              ) : null}
-            </div>
-          </div>
-        )}
 
         {data && (
           <div className="mt-3 flex flex-col gap-2.5 border-t border-[#eef1f5] pt-3 lg:flex-row lg:items-center lg:justify-between">
@@ -425,6 +376,12 @@ export function PostMarketAnalysisPanel({
               </span>
             </div>
           </div>
+        )}
+
+        {deliveryFilter === 'all' && (
+          <p className="mt-2.5 rounded-md border border-[#f2d398] bg-[#fff8ea] px-3 py-2 text-[11px] font-medium text-[#8a5700]">
+            Showing <strong>All Logged</strong> signals (including unsent or dev-only scans). Switch to <strong>Sent Only</strong> to match live Telegram-sent trades.
+          </p>
         )}
 
         {data && ((data.excludedUnsentCount || 0) > 0 || (data.excludedExitCount || 0) > 0) && (
@@ -594,18 +551,187 @@ export function PostMarketAnalysisPanel({
             </div>
           </div>
 
+          {/* RULE PERFORMANCE BAR CHART (PROFIT vs LOSS COUNTS PER RULE) */}
+          <div className="rounded-lg border border-[#d9dee6] bg-white p-4">
+            <div className="flex flex-col gap-2 border-b border-[#eef1f5] pb-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <BarChart3 className="h-4 w-4 text-[#141a26]" />
+                  <h3 className="font-display text-lg font-bold text-[#141a26] leading-none">
+                    RULE PERFORMANCE: PROFIT vs LOSS COUNTS
+                  </h3>
+                </div>
+                <p className="mt-1 text-[11px] text-[#6b7385]">
+                  Click any rule to filter the trade table below and spot low-performing rules to pause.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold text-[#525b6e]">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2.5 w-2.5 rounded-xs bg-[#1b8a4b]" />
+                  Profit
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2.5 w-2.5 rounded-xs bg-[#c93348]" />
+                  Loss
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2.5 w-2.5 rounded-xs bg-[#cbd2de]" />
+                  Flat / Open
+                </span>
+                {ruleFilter !== 'ALL' && (
+                  <button
+                    type="button"
+                    onClick={() => setRuleFilter('ALL')}
+                    className="rounded border border-[#d9dee6] bg-[#f8f9fb] px-2 py-0.5 text-[11px] font-semibold text-[#141a26] hover:border-[#141a26]"
+                  >
+                    Clear Rule Filter
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-3 space-y-2.5">
+              {ruleChartData.rows.map((r) => {
+                const isSelected = ruleFilter === r.category;
+                const decided = r.wins + r.losses;
+                const winPct = (r.wins / ruleChartData.maxCount) * 100;
+                const lossPct = (r.losses / ruleChartData.maxCount) * 100;
+                const flatPct = (r.flat / ruleChartData.maxCount) * 100;
+                const statusClass =
+                  r.status === 'Strong'
+                    ? 'text-[#17603a]'
+                    : r.status === 'Low'
+                      ? 'text-[#b42336]'
+                      : r.status === 'Mixed'
+                        ? 'text-[#92540a]'
+                        : 'text-[#8a93a6]';
+
+                return (
+                  <button
+                    key={r.category}
+                    type="button"
+                    onClick={() => setRuleFilter((prev) => (prev === r.category ? 'ALL' : r.category))}
+                    className={`w-full rounded-md border px-3 py-2.5 text-left transition-colors ${
+                      isSelected
+                        ? 'border-[#141a26] bg-[#f4f7fc]'
+                        : 'border-[#eef1f5] bg-[#fbfcfe] hover:border-[#cbd2de] hover:bg-[#f4f6f9]'
+                    }`}
+                  >
+                    <div className="grid grid-cols-1 gap-2 md:grid-cols-[200px_1fr_140px] md:items-center md:gap-4">
+                      {/* Rule label & status */}
+                      <div className="min-w-0">
+                        <div className="flex items-center justify-between gap-2 md:justify-start">
+                          <span className="truncate text-xs font-bold text-[#141a26]">{r.label}</span>
+                          <span className={`font-mono text-[10px] font-bold uppercase ${statusClass}`}>
+                            {r.status}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 font-mono text-[10.5px] text-[#6b7385] tabular-nums">
+                          {r.total} trade{r.total === 1 ? '' : 's'}
+                          {decided > 0 ? ` · ${r.winRate.toFixed(0)}% win` : ''}
+                        </div>
+                      </div>
+
+                      {/* Horizontal grouped Profit / Loss / Flat bars */}
+                      <div className="space-y-1.5">
+                        {/* Profit bar */}
+                        <div className="flex items-center gap-2">
+                          <div className="relative h-3 flex-1 overflow-hidden rounded-xs bg-[#eef1f5]">
+                            {r.wins > 0 && (
+                              <div
+                                className="h-full rounded-xs bg-[#1b8a4b] transition-all duration-300"
+                                style={{ width: `${Math.max(3, winPct)}%` }}
+                              />
+                            )}
+                          </div>
+                          <span className="w-8 text-right font-mono text-[11px] font-bold tabular-nums text-[#1b8a4b]">
+                            {r.wins}
+                          </span>
+                        </div>
+
+                        {/* Loss bar */}
+                        <div className="flex items-center gap-2">
+                          <div className="relative h-3 flex-1 overflow-hidden rounded-xs bg-[#eef1f5]">
+                            {r.losses > 0 && (
+                              <div
+                                className="h-full rounded-xs bg-[#c93348] transition-all duration-300"
+                                style={{ width: `${Math.max(3, lossPct)}%` }}
+                              />
+                            )}
+                          </div>
+                          <span className="w-8 text-right font-mono text-[11px] font-bold tabular-nums text-[#c93348]">
+                            {r.losses}
+                          </span>
+                        </div>
+
+                        {/* Flat / Open bar (only show when flat count > 0) */}
+                        {r.flat > 0 && (
+                          <div className="flex items-center gap-2">
+                            <div className="relative h-2.5 flex-1 overflow-hidden rounded-xs bg-[#eef1f5]">
+                              <div
+                                className="h-full rounded-xs bg-[#aeb6c4] transition-all duration-300"
+                                style={{ width: `${Math.max(3, flatPct)}%` }}
+                              />
+                            </div>
+                            <span className="w-8 text-right font-mono text-[10.5px] font-semibold tabular-nums text-[#6b7385]">
+                              {r.flat}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Net P&L summary */}
+                      <div className="flex items-center justify-between border-t border-[#eef1f5] pt-1.5 font-mono tabular-nums md:block md:border-t-0 md:pt-0 md:text-right">
+                        <span className="text-[10.5px] text-[#6b7385] md:hidden">Net 1-Lot P&amp;L</span>
+                        <div>
+                          <div
+                            className={`text-sm font-bold ${
+                              r.total === 0
+                                ? 'text-[#8a93a6]'
+                                : r.netPnl > 0
+                                  ? 'text-[#1b8a4b]'
+                                  : r.netPnl < 0
+                                    ? 'text-[#c93348]'
+                                    : 'text-[#525b6e]'
+                            }`}
+                          >
+                            {r.total > 0 ? fmtSignedInr(r.netPnl) : '₹0'}
+                          </div>
+                          <div className="hidden text-[10px] text-[#6b7385] md:block">
+                            {r.wins}W · {r.losses}L{r.flat > 0 ? ` · ${r.flat}F` : ''}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* FULL TABULAR LIST ORDERED BY STOCK WITH PER-STOCK AVERAGE ROW */}
           <div className="overflow-hidden rounded-lg border border-[#d9dee6] bg-white">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#eef1f5] px-4 py-3">
               <div>
                 <h3 className="font-display text-lg font-bold text-[#141a26]">
                   STOCK-BY-STOCK AUDIT TABLE ({filteredTrades.length} rows
+                  {ruleFilter !== 'ALL' ? ` · ${RULE_LABELS[ruleFilter]}` : ''}
                   {groupAverages.size > 0 ? ` · ${groupAverages.size} multi-entry averages` : ''})
                 </h3>
                 <p className="text-[11px] text-[#6b7385]">
                   Rows are ordered by stock/option. When SL hits first, Targets show —; if price later returns to Open, a Re-Entry row appears directly underneath with an Average calculation row.
                 </p>
               </div>
+              {ruleFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setRuleFilter('ALL')}
+                  className="inline-flex min-h-[32px] items-center gap-1 rounded border border-[#d9dee6] bg-[#f8f9fb] px-2.5 text-[11px] font-semibold text-[#141a26] hover:border-[#141a26]"
+                >
+                  <X className="h-3 w-3" />
+                  All Rules
+                </button>
+              )}
             </div>
 
             {filteredTrades.length === 0 ? (
@@ -683,6 +809,15 @@ export function PostMarketAnalysisPanel({
                                             ? 'D&S Zone'
                                             : 'Equity'}{' '}
                                   · Lot {t.lotSize}
+                                  {deliveryFilter === 'all' && (
+                                    <span
+                                      className={`ml-1.5 font-semibold ${
+                                        t.telegramSent ? 'text-[#1b8a4b]' : 'text-[#92540a]'
+                                      }`}
+                                    >
+                                      · {t.telegramSent ? 'TG Sent' : 'Unsent'}
+                                    </span>
+                                  )}
                                 </div>
                               </td>
                               <td className="px-2.5 py-2.5 text-right font-mono font-semibold text-[#141a26] whitespace-nowrap tabular-nums">

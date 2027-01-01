@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ArrowDownRight, ArrowUpRight, Pause, Play, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import type { SmartMoneySnapshot } from '../types/market';
+import { authFetch } from '../utils/auth';
 import { brokerDisplayName, fmtInr, fmtPct, fmtVol, moveTone } from '../utils/format';
 import { Sparkline } from './Sparkline';
 import { OrbBreakoutPanel } from './OrbBreakoutPanel';
+
+type ReplayStep = NonNullable<SmartMoneySnapshot['replaySteps']>[number];
 
 interface SmartMoneyViewProps {
   data: SmartMoneySnapshot | null;
@@ -18,13 +21,37 @@ export function SmartMoneyView({ data, loading, error, onSelectSymbol, onRefresh
   const [sortBy, setSortBy] = useState<'pct' | 'fromOpen' | 'volume'>('pct');
   const [filterText, setFilterText] = useState('');
 
-  // Intraday Replay state
+  // Intraday Replay state (loaded on demand from /api/sm/replay)
   const [replayOpen, setReplayOpen] = useState(false);
+  const [replaySteps, setReplaySteps] = useState<ReplayStep[]>([]);
+  const [replayLoading, setReplayLoading] = useState(false);
+  const [replayError, setReplayError] = useState<string | null>(null);
   const [replayIdx, setReplayIdx] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<1 | 2 | 4 | 8>(2);
 
-  const steps = data?.replaySteps || [];
+  const loadReplayFrames = useCallback(async () => {
+    setReplayLoading(true);
+    setReplayError(null);
+    try {
+      const r = await authFetch('/api/sm/replay');
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const json = (await r.json()) as { replaySteps?: ReplayStep[] };
+      const frames = Array.isArray(json.replaySteps) ? json.replaySteps : [];
+      setReplaySteps(frames);
+      setReplayIdx(frames.length > 0 ? 0 : null);
+      if (frames.length < 2) {
+        setReplayError('Not enough intraday bars yet for Session Replay.');
+      }
+    } catch {
+      setReplayError('Could not load replay frames. Please try again.');
+    } finally {
+      setReplayLoading(false);
+    }
+  }, []);
+
+  const steps = replaySteps.length > 0 ? replaySteps : data?.replaySteps || [];
+  const availableReplayCount = Math.max(steps.length, data?.replayCount ?? 0);
   const currentStep = replayOpen && steps.length > 0
     ? steps[Math.min(replayIdx ?? steps.length - 1, steps.length - 1)]
     : null;
@@ -131,9 +158,15 @@ export function SmartMoneyView({ data, loading, error, onSelectSymbol, onRefresh
               const next = !replayOpen;
               setReplayOpen(next);
               setPlaying(false);
-              if (next && steps.length > 0) setReplayIdx(0);
+              if (next) {
+                if (steps.length >= 2) {
+                  setReplayIdx(0);
+                } else {
+                  void loadReplayFrames();
+                }
+              }
             }}
-            disabled={steps.length < 2}
+            disabled={availableReplayCount < 2 && !replayOpen}
             className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-md border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
               replayOpen
                 ? 'border-[#2563eb] bg-[#2563eb] text-white'
@@ -141,10 +174,22 @@ export function SmartMoneyView({ data, loading, error, onSelectSymbol, onRefresh
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
-            {replayOpen ? 'Exit Replay' : 'Session Replay'}
+            {replayOpen ? 'Exit Replay' : replayLoading ? 'Loading…' : 'Session Replay'}
           </button>
         </div>
       </div>
+
+      {/* Intraday Session Replay Loading / Error */}
+      {replayOpen && replayLoading && steps.length < 2 && (
+        <div className="rounded-lg border border-[#c7d7f7] bg-white p-4 text-xs text-[#525b6e]">
+          Loading intraday replay frames…
+        </div>
+      )}
+      {replayOpen && !replayLoading && replayError && steps.length < 2 && (
+        <div className="rounded-lg border border-[#f5c2c7] bg-[#fff5f5] p-3 text-xs text-[#b42336]">
+          {replayError}
+        </div>
+      )}
 
       {/* Intraday Session Replay Controls */}
       {replayOpen && steps.length >= 2 && (

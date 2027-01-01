@@ -7,6 +7,7 @@ import {
   HistogramSeries,
   LineSeries,
   LineStyle,
+  TickMarkType,
   type IChartApi,
   type ISeriesApi,
   type SeriesMarker,
@@ -19,6 +20,60 @@ import { authFetch } from '../utils/auth';
 import { DemandSupplyZonesPrimitive } from '../utils/dsZonesPrimitive';
 import { brokerDisplayName, fmtAgo, fmtInr, fmtNum, fmtPct, moveTone, safeHref } from '../utils/format';
 import { RiskCalculator } from './RiskCalculator';
+
+const IST_TIME_FMT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+const IST_DAY_FMT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  day: '2-digit',
+});
+
+const IST_MONTH_FMT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  month: 'short',
+});
+
+const IST_YEAR_FMT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  year: 'numeric',
+});
+
+const IST_DATE_FMT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  day: '2-digit',
+  month: 'short',
+  year: 'numeric',
+});
+
+const IST_DATETIME_FMT = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  day: '2-digit',
+  month: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+function formatIstTick(time: Time, tickMarkType: TickMarkType): string {
+  if (typeof time !== 'number') return '';
+  const d = new Date(time * 1000);
+  if (tickMarkType === TickMarkType.Year) return IST_YEAR_FMT.format(d);
+  if (tickMarkType === TickMarkType.Month) return IST_MONTH_FMT.format(d);
+  if (tickMarkType === TickMarkType.DayOfMonth) return IST_DAY_FMT.format(d);
+  return IST_TIME_FMT.format(d);
+}
+
+function formatIstCrosshair(time: Time, tf: string): string {
+  if (typeof time !== 'number') return '';
+  const d = new Date(time * 1000);
+  if (tf === '1d') return IST_DATE_FMT.format(d);
+  return `${IST_DATETIME_FMT.format(d)} IST`;
+}
 
 interface StockDetailModalProps {
   sym: string;
@@ -206,6 +261,10 @@ export function StockDetailModal({
         borderColor: '#e5e9f0',
         timeVisible: tf !== '1d',
         secondsVisible: false,
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => formatIstTick(time, tickMarkType),
+      },
+      localization: {
+        timeFormatter: (time: Time) => formatIstCrosshair(time, tf),
       },
     });
     chartInstanceRef.current = chart;
@@ -396,7 +455,7 @@ export function StockDetailModal({
     chart.timeScale().fitContent();
 
     const ro = new ResizeObserver(() => {
-      if (el && chartInstanceRef.current) {
+      if (el && el.clientWidth > 0 && chartInstanceRef.current) {
         chartInstanceRef.current.applyOptions({ width: el.clientWidth });
       }
     });

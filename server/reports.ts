@@ -6,6 +6,7 @@ import PDFDocument from 'pdfkit';
 import jpeg from 'jpeg-js';
 import { Resvg } from '@resvg/resvg-js';
 import type {
+  AlertCategory,
   AlertInstrumentType,
   PostMarketOutcome,
   ReportDeliveryScope,
@@ -669,6 +670,96 @@ export function buildTelegramLogsCsv(logsRes: TelegramLogsResponse): Buffer {
 // PDF Exporters (pdfkit + Embedded DejaVu TTF for ₹)
 // ==========================================
 
+const PDF_CORE_RULES: AlertCategory[] = [
+  'DS_ZONE',
+  'ORB_VWAP',
+  'SWING_VCP',
+  'MOMENTUM',
+  'OPTION_OI',
+  'OPTION_SIGNAL',
+];
+
+const PDF_RULE_LABELS: Record<AlertCategory, string> = {
+  DS_ZONE: 'Demand & Supply Zone',
+  ORB_VWAP: '15m ORB / VWAP',
+  SWING_VCP: 'Swing VCP',
+  MOMENTUM: 'Momentum Surge',
+  OPTION_OI: 'Option Chain OI / PCR',
+  OPTION_SIGNAL: 'Option Signal (CE / PE)',
+  CUSTOM: 'Custom Price Alert',
+};
+
+interface PdfRuleStatRow {
+  category: AlertCategory;
+  label: string;
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  flat: number;
+  winRate: number;
+  t1Hits: number;
+  t2Hits: number;
+  slHits: number;
+  netPnl: number;
+  avgPnl: number;
+}
+
+function buildRuleBreakdownForPdf(rows: ReportTradeRow[]): PdfRuleStatRow[] {
+  const map = new Map<AlertCategory, PdfRuleStatRow>();
+  const ensure = (cat: AlertCategory): PdfRuleStatRow => {
+    let r = map.get(cat);
+    if (!r) {
+      r = {
+        category: cat,
+        label: PDF_RULE_LABELS[cat] || cat,
+        totalTrades: 0,
+        wins: 0,
+        losses: 0,
+        flat: 0,
+        winRate: 0,
+        t1Hits: 0,
+        t2Hits: 0,
+        slHits: 0,
+        netPnl: 0,
+        avgPnl: 0,
+      };
+      map.set(cat, r);
+    }
+    return r;
+  };
+
+  for (const cat of PDF_CORE_RULES) ensure(cat);
+
+  for (const t of rows) {
+    const r = ensure(t.category);
+    r.totalTrades++;
+    if (isWinOutcome(t.outcome, t.oneLotPnl)) r.wins++;
+    else if (isLossOutcome(t.outcome, t.oneLotPnl)) r.losses++;
+    else r.flat++;
+    if (t.t1HitTime) r.t1Hits++;
+    if (t.t2HitTime) r.t2Hits++;
+    if (t.slHitTime) r.slHits++;
+    r.netPnl = round2(r.netPnl + t.oneLotPnl);
+  }
+
+  const out = Array.from(map.values()).map((r) => {
+    const decided = r.wins + r.losses;
+    return {
+      ...r,
+      winRate: decided > 0 ? round2((r.wins / decided) * 100) : 0,
+      avgPnl: r.totalTrades > 0 ? round2(r.netPnl / r.totalTrades) : 0,
+    };
+  });
+
+  // Active rules sorted best-to-worst by Net 1-Lot P&L; quiet 0-trade rules at the bottom
+  return out.sort((a, b) => {
+    if (a.totalTrades > 0 && b.totalTrades === 0) return -1;
+    if (a.totalTrades === 0 && b.totalTrades > 0) return 1;
+    if (b.netPnl !== a.netPnl) return b.netPnl - a.netPnl;
+    return a.label.localeCompare(b.label);
+  });
+}
+
 export async function buildTradesPdf(report: ReportSummaryResponse): Promise<Buffer> {
   const fonts = resolveFontPaths();
   return new Promise((resolve, reject) => {
@@ -784,6 +875,125 @@ export async function buildTradesPdf(report: ReportSummaryResponse): Promise<Buf
       }
       y += 12;
     }
+
+    // Rule Performance Breakdown (all 6 core rules + CUSTOM if present)
+    const ruleStats = buildRuleBreakdownForPdf(report.trades);
+    if (y > doc.page.height - 140) {
+      doc.addPage();
+      y = 30;
+    }
+    doc.font('SansBold').fontSize(9.5).fillColor('#141a26')
+      .text('Rule Performance Breakdown (Profit & Loss Stocks per Rule)', left, y);
+    y += 14;
+    const ruleCols = [
+      { label: 'Rule', w: 170, align: 'left' as const },
+      { label: 'Trades', w: 48, align: 'right' as const },
+      { label: 'Profit', w: 48, align: 'right' as const },
+      { label: 'Loss', w: 48, align: 'right' as const },
+      { label: 'Flat', w: 44, align: 'right' as const },
+      { label: 'Win %', w: 58, align: 'right' as const },
+      { label: 'T1 / T2 / SL', w: 86, align: 'right' as const },
+      { label: 'Avg P&L', w: 82, align: 'right' as const },
+      { label: 'Net 1-Lot P&L', w: 96, align: 'right' as const },
+      { label: 'Status', w: usableW - 680, align: 'center' as const },
+    ];
+    doc.rect(left, y, usableW, 16).fill('#141a26');
+    let rux = left + 4;
+    for (const c of ruleCols) {
+      doc.font('SansBold').fontSize(7).fillColor('#ffffff').text(c.label, rux, y + 4.5, { width: c.w - 8, align: c.align });
+      rux += c.w;
+    }
+    y += 16;
+
+    for (let i = 0; i < ruleStats.length; i++) {
+      if (y > doc.page.height - 50) {
+        doc.addPage();
+        y = 30;
+      }
+      const rs = ruleStats[i];
+      doc.rect(left, y, usableW, 14).fill(i % 2 === 1 ? '#f8f9fb' : '#ffffff');
+      rux = left + 4;
+      const decided = rs.wins + rs.losses;
+      const statusText =
+        rs.totalTrades === 0
+          ? 'No Trades'
+          : decided === 0
+            ? 'Pending'
+            : rs.netPnl < 0 || rs.winRate < 40
+              ? 'Low'
+              : rs.netPnl > 0 && rs.winRate >= 60
+                ? 'Strong'
+                : 'Mixed';
+      const vals = [
+        rs.label,
+        String(rs.totalTrades),
+        String(rs.wins),
+        String(rs.losses),
+        String(rs.flat),
+        decided > 0 ? `${rs.winRate.toFixed(1)}%` : '—',
+        `${rs.t1Hits} / ${rs.t2Hits} / ${rs.slHits}`,
+        rs.totalTrades > 0 ? fmtSignedInr(rs.avgPnl) : '—',
+        rs.totalTrades > 0 ? fmtSignedInr(rs.netPnl) : '₹0',
+        statusText,
+      ];
+      ruleCols.forEach((c, ci) => {
+        let color = rs.totalTrades === 0 ? '#8c95a6' : '#141a26';
+        let font = ci === 0 ? 'SansBold' : 'Mono';
+        if (rs.totalTrades > 0) {
+          if (ci === 2 && rs.wins > 0) color = '#1b8a4b';
+          else if (ci === 3 && rs.losses > 0) color = '#b42336';
+          else if (ci === 5 && decided > 0) color = rs.winRate >= 50 ? '#1b8a4b' : '#b42336';
+          else if (ci === 8) {
+            color = rs.netPnl > 0 ? '#1b8a4b' : rs.netPnl < 0 ? '#b42336' : '#525b6e';
+            font = 'MonoBold';
+          } else if (ci === 9) {
+            font = 'SansBold';
+            color =
+              statusText === 'Strong'
+                ? '#1b8a4b'
+                : statusText === 'Low'
+                  ? '#b42336'
+                  : statusText === 'Mixed'
+                    ? '#92540a'
+                    : '#525b6e';
+          }
+        }
+        doc.font(font).fontSize(7).fillColor(color).text(vals[ci], rux, y + 3.5, { width: c.w - 8, align: c.align });
+        rux += c.w;
+      });
+      y += 14;
+    }
+
+    // Total reconciliation row
+    if (y > doc.page.height - 50) {
+      doc.addPage();
+      y = 30;
+    }
+    doc.rect(left, y, usableW, 15).fillAndStroke('#eef1f5', '#d9dee6');
+    rux = left + 4;
+    const totDecided = s.wins + s.losses;
+    const totVals = [
+      'Total (All Rules)',
+      String(s.totalTrades),
+      String(s.wins),
+      String(s.losses),
+      String(s.flat),
+      totDecided > 0 ? `${s.winRate.toFixed(1)}%` : '—',
+      `${s.t1Hits} / ${s.t2Hits} / ${s.slHits}`,
+      s.totalTrades > 0 ? fmtSignedInr(s.avgPnl) : '—',
+      fmtSignedInr(s.netPnl),
+      '',
+    ];
+    ruleCols.forEach((c, ci) => {
+      let color = '#141a26';
+      if (ci === 2 && s.wins > 0) color = '#1b8a4b';
+      else if (ci === 3 && s.losses > 0) color = '#b42336';
+      else if (ci === 8) color = s.netPnl > 0 ? '#1b8a4b' : s.netPnl < 0 ? '#b42336' : '#525b6e';
+      doc.font(ci === 0 ? 'SansBold' : 'MonoBold').fontSize(7).fillColor(color)
+        .text(totVals[ci], rux, y + 4, { width: c.w - 8, align: c.align });
+      rux += c.w;
+    });
+    y += 26;
 
     // Trade Ledger
     const cols = [

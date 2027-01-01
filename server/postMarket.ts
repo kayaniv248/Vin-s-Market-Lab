@@ -16,11 +16,6 @@ import type {
 import { fetchCandles, getMarketStatus, getSmartMoneySnapshot } from './dataService.ts';
 import { getOptionChain } from './options.ts';
 import { FALLBACK_FNO_LOTS } from './optionSignals.ts';
-import {
-  groupTradesByContract,
-  renderPostMarketSummaryPng,
-  renderStockAuditPng,
-} from './postMarketImage.ts';
 import { getFnoLotSizeMap, getUpstoxToken, isUpstoxConfigured } from './upstox.ts';
 import {
   dbClearAlerts,
@@ -908,7 +903,7 @@ export async function runPostMarketAnalysis(
     const hasSavedLegs = Boolean(saved && Array.isArray(saved.legs) && saved.legs.length > 0);
     if (hasSavedLegs && (saved!.finalized || !forceRefresh)) {
       reusedAlerts.push(a);
-      trades.push(...saved!.legs!);
+      trades.push(...saved!.legs!.map((l) => ({ ...l, telegramSent: Boolean(a.telegramSent) })));
     } else {
       alertsToFetch.push(a);
     }
@@ -1223,6 +1218,7 @@ export async function runPostMarketAnalysis(
         verdictNote,
         priceMode,
         title: alert.title,
+        telegramSent: Boolean(alert.telegramSent),
       };
       alertTrades.push(row);
       trades.push(row);
@@ -1502,10 +1498,316 @@ function fmtLevelWithTime(price: number, hitTime: string | null): string {
   return `${fmtPriceCompact(price)}(${t})`;
 }
 
+const WHY_LOSS_RULE_WEIGHT: Record<AlertCategory, number> = {
+  DS_ZONE: 2,
+  ORB_VWAP: 2,
+  SWING_VCP: 2,
+  MOMENTUM: 1,
+  OPTION_OI: 1,
+  OPTION_SIGNAL: 1,
+  CUSTOM: 0,
+};
+
+const WHY_LOSS_RULE_LABELS: Record<AlertCategory, string> = {
+  DS_ZONE: 'Demand & Supply Zone',
+  ORB_VWAP: '15m ORB / VWAP',
+  SWING_VCP: 'Swing VCP',
+  MOMENTUM: 'Momentum Surge',
+  OPTION_OI: 'Option Chain OI/PCR',
+  OPTION_SIGNAL: 'Option Signal',
+  CUSTOM: 'Custom Price Alert',
+};
+
+function resolveTradeDirBias(a: {
+  side: 'BUY' | 'SELL';
+  instrumentType?: string;
+  optionType?: 'CE' | 'PE';
+}): 'BUY' | 'SELL' {
+  const isOpt = a.instrumentType === 'INDEX_OPT' || a.instrumentType === 'STOCK_OPT';
+  if (isOpt && a.optionType) {
+    if (a.optionType === 'CE') return a.side === 'BUY' ? 'BUY' : 'SELL';
+    if (a.optionType === 'PE') return a.side === 'BUY' ? 'SELL' : 'BUY';
+  }
+  return a.side;
+}
+
+function parseClockMins(label?: string | null): number | null {
+  if (!label) return null;
+  const m = /(\d{1,2}):(\d{2})/.exec(label);
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm) || hh > 23 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+
+function calcTradeDte(tradeDateIst: string, expiryIso?: string): number | null {
+  if (!expiryIso || !/^\d{4}-\d{2}-\d{2}$/.test(expiryIso) || !/^\d{4}-\d{2}-\d{2}$/.test(tradeDateIst)) {
+    return null;
+  }
+  const tMs = Date.parse(`${tradeDateIst}T00:00:00Z`);
+  const eMs = Date.parse(`${expiryIso}T00:00:00Z`);
+  if (!Number.isFinite(tMs) || !Number.isFinite(eMs)) return null;
+  return Math.round((eMs - tMs) / (24 * 3600 * 1000));
+}
+
+function extractOrbVolMultiple(text: string): number | null {
+  const m = /([0-9]+(?:\.[0-9]+)?)x\s*Vol/i.exec(text || '');
+  if (!m) return null;
+  const v = Number(m[1]);
+  return Number.isFinite(v) ? v : null;
+}
+
+function buildWhyLossTelegramChunks(
+  analysis: PostMarketAnalysisResponse,
+  alertsPool: TriggeredAlert[]
+): string[] {
+  const divider = '━━━━━━━━━━━━━━━━━━━━━━';
+  const allTrades = analysis.trades || [];
+  const losses = allTrades
+    .filter((t) => t.outcome === 'SL_HIT' || t.outcome === 'LOSS' || t.oneLotPnl < 0)
+    .sort((a, b) => a.oneLotPnl - b.oneLotPnl);
+
+  if (losses.length === 0) {
+    return [
+      [
+        `<b>📉 WHY LOSS BRIEF · ${escapeHtml(analysis.sessionDate)} (4:00 PM IST)</b>`,
+        divider,
+        `✅ <b>Zero losing trades today!</b>`,
+        `All <b>${allTrades.length}</b> audited recommendation${allTrades.length === 1 ? '' : 's'} closed profitable or flat.`,
+        divider,
+        `<i>Full trade audit available in App → Alerts → Why Loss</i>`,
+      ].join('\n'),
+    ];
+  }
+
+  // Merge journal + live alerts pool (deduped by id) for full rule journey
+  const alertById = new Map<string, TriggeredAlert>();
+  for (const a of journal) alertById.set(a.id, a);
+  for (const a of alertsPool) alertById.set(a.id, a);
+
+  const alertsByDaySym = new Map<string, TriggeredAlert[]>();
+  for (const a of alertById.values()) {
+    if (a.isExitAlert || a.category === 'CUSTOM') continue;
+    const dStr = a.sessionDate || toIstDateStr(a.time);
+    const k = `${dStr}:${(a.sym || '').toUpperCase()}`;
+    const list = alertsByDaySym.get(k) || [];
+    list.push(a);
+    alertsByDaySym.set(k, list);
+  }
+
+  // Detect same-day Equity + Option double exposure
+  const instByDaySym = new Map<string, Set<string>>();
+  for (const t of allTrades) {
+    const k = `${t.dateIst}:${t.sym.toUpperCase()}`;
+    const set = instByDaySym.get(k) || new Set<string>();
+    set.add(t.instrumentType === 'EQUITY' ? 'EQ' : 'OPT');
+    instByDaySym.set(k, set);
+  }
+
+  const grossLoss = losses.reduce((acc, t) => acc + t.oneLotPnl, 0);
+  const avgLoss = grossLoss / losses.length;
+  const slCount = losses.filter((t) => t.outcome === 'SL_HIT').length;
+  const openLossCount = losses.length - slCount;
+  const buyLosses = losses.filter((t) => t.side === 'BUY');
+  const sellLosses = losses.filter((t) => t.side === 'SELL');
+  const buyLossPnl = buyLosses.reduce((acc, t) => acc + t.oneLotPnl, 0);
+  const sellLossPnl = sellLosses.reduce((acc, t) => acc + t.oneLotPnl, 0);
+  const eqCount = losses.filter((t) => t.instrumentType === 'EQUITY').length;
+  const optCount = losses.length - eqCount;
+
+  const firstRuleMap = new Map<AlertCategory, { cat: AlertCategory; count: number; totalLoss: number }>();
+  const patternCount = new Map<string, number>();
+
+  const bumpPattern = (label: string) => {
+    patternCount.set(label, (patternCount.get(label) || 0) + 1);
+  };
+
+  const tradeBlocks: string[] = [];
+
+  for (let i = 0; i < losses.length; i++) {
+    const trade = losses[i];
+    const isOpt = trade.instrumentType === 'INDEX_OPT' || trade.instrumentType === 'STOCK_OPT';
+    const dirBias = resolveTradeDirBias(trade);
+    const primaryAlert =
+      alertById.get(trade.alertId) ||
+      (trade.parentAlertId ? alertById.get(trade.parentAlertId) : undefined) ||
+      null;
+
+    const dKey = `${trade.dateIst}:${trade.sym.toUpperCase()}`;
+    const sameDaySymAlerts = (alertsByDaySym.get(dKey) || []).sort(
+      (a, b) => Date.parse(a.time) - Date.parse(b.time)
+    );
+    const sameDirAlerts = sameDaySymAlerts.filter((a) => resolveTradeDirBias(a) === dirBias);
+    const oppositeRules = sameDaySymAlerts.filter((a) => resolveTradeDirBias(a) !== dirBias);
+
+    const firstAlert = sameDirAlerts[0] || primaryAlert;
+    const firstCat: AlertCategory = firstAlert?.category || trade.category;
+    const fr = firstRuleMap.get(firstCat) || { cat: firstCat, count: 0, totalLoss: 0 };
+    fr.count += 1;
+    fr.totalLoss += trade.oneLotPnl;
+    firstRuleMap.set(firstCat, fr);
+
+    const distinctCats: AlertCategory[] = [];
+    for (const a of sameDirAlerts) {
+      if (!distinctCats.includes(a.category)) distinctCats.push(a.category);
+    }
+    if (distinctCats.length === 0) distinctCats.push(trade.category);
+
+    let confluenceScore = 0;
+    for (const c of distinctCats) confluenceScore += WHY_LOSS_RULE_WEIGHT[c] ?? 0;
+    const hasHistory = sameDaySymAlerts.length > 0;
+    const confluenceGrade = !hasHistory
+      ? 'N/A'
+      : distinctCats.length >= 2 && confluenceScore >= 4
+        ? 'A+'
+        : distinctCats.length >= 2 && confluenceScore >= 3
+          ? 'A'
+          : 'Low';
+
+    const hasConflict = hasHistory && oppositeRules.length > 0;
+    const doubleExposure = (instByDaySym.get(dKey)?.size || 0) > 1;
+    const slRiskPct =
+      trade.entryPrice > 0 && trade.stopLoss > 0
+        ? Math.abs(((trade.entryPrice - trade.stopLoss) / trade.entryPrice) * 100)
+        : 0;
+    const dte = isOpt ? calcTradeDte(trade.dateIst, primaryAlert?.expiry) : null;
+    const entryMins = parseClockMins(trade.recommendedAtIst);
+    const slMins = parseClockMins(trade.slHitTime);
+    const minsHeld =
+      trade.outcome === 'SL_HIT' && entryMins != null && slMins != null && slMins >= entryMins
+        ? slMins - entryMins
+        : null;
+
+    const reasons: string[] = [];
+    if (entryMins != null && entryMins < 9 * 60 + 15) {
+      reasons.push(`Pre-open entry (${trade.recommendedAtIst})`);
+      bumpPattern('Pre-open entry (<09:15)');
+    } else if (entryMins != null && entryMins < 9 * 60 + 30) {
+      reasons.push(`Early open volatility (${trade.recommendedAtIst})`);
+      bumpPattern('Early opening-range (<09:30)');
+    }
+    if (dte != null && dte <= 3) {
+      reasons.push(dte <= 0 ? '0 DTE expiry theta decay' : `${dte} DTE near-expiry decay`);
+      bumpPattern('Near-expiry option (≤3 DTE)');
+    }
+    if (isOpt && trade.entryPrice > 0 && trade.entryPrice < 20) {
+      reasons.push(`Low option premium (₹${trade.entryPrice.toFixed(1)})`);
+      bumpPattern('Low-premium option (<₹20)');
+    }
+    if (!isOpt && slRiskPct > 3.0) {
+      reasons.push(`Wide SL (${slRiskPct.toFixed(1)}%)`);
+      bumpPattern('Wide intraday stop loss');
+    } else if (isOpt && slRiskPct > 22) {
+      reasons.push(`Wide option SL (${slRiskPct.toFixed(1)}%)`);
+      bumpPattern('Wide option stop loss');
+    }
+    if (minsHeld != null && minsHeld <= 15) {
+      reasons.push(`Quick SL in ${minsHeld}m`);
+      bumpPattern('Quick stop-out (≤15m)');
+    }
+    const volX = extractOrbVolMultiple(
+      [trade.title, ...sameDirAlerts.map((r) => r.title)].join(' · ')
+    );
+    if (volX != null && volX < 1.5 && distinctCats.includes('ORB_VWAP')) {
+      reasons.push(`Low-vol ORB (${volX.toFixed(1)}x)`);
+      bumpPattern('Low-volume ORB breakout');
+    }
+    if (doubleExposure) {
+      reasons.push('EQ + OPT double exposure');
+      bumpPattern('Double exposure (EQ + OPT)');
+    }
+    if (hasConflict) {
+      reasons.push(`Opposite ${dirBias === 'BUY' ? 'SELL' : 'BUY'} signal conflict`);
+      bumpPattern('Opposite-side rule conflict');
+    }
+    if (confluenceGrade === 'Low') {
+      reasons.push(`Single/low confluence (${distinctCats.length} rule · ${confluenceScore} pts)`);
+      bumpPattern('Single/low confluence');
+    }
+    if (reasons.length === 0) {
+      reasons.push(
+        trade.outcome === 'SL_HIT'
+          ? 'Price reversed and hit SL'
+          : 'Closed below entry without target'
+      );
+      bumpPattern('Price reversal / no follow-through');
+    }
+
+    const firstTime = firstAlert ? fmtIstHHMM(firstAlert.time) : fmtIstHHMM(trade.time);
+    const rulesText = distinctCats.map((c) => WHY_LOSS_RULE_LABELS[c] || c).join(' + ');
+    const exitText =
+      trade.outcome === 'SL_HIT'
+        ? `SL Hit @ ${trade.slHitTime ? trade.slHitTime.replace(' IST', '') : fmtPriceCompact(trade.exitPrice)}`
+        : `Exit ₹${fmtPriceCompact(trade.exitPrice)}`;
+    const instTag = isOpt ? 'OPT' : 'EQ';
+
+    tradeBlocks.push(
+      [
+        `<b>${i + 1}. ${escapeHtml(trade.contractLabel)}</b> · ${trade.side} ${instTag} · <b>${fmtSignedInr(trade.oneLotPnl)}</b>`,
+        `   1st: ${escapeHtml(WHY_LOSS_RULE_LABELS[firstCat])} (${firstTime} IST)`,
+        distinctCats.length > 1 ? `   Rules: ${escapeHtml(rulesText)}` : null,
+        `   ${escapeHtml(exitText)}  |  Entry ₹${fmtPriceCompact(trade.entryPrice)} → SL ₹${fmtPriceCompact(trade.stopLoss)}`,
+        `   Why: ${escapeHtml(reasons.slice(0, 3).join(' · '))}`,
+      ]
+        .filter(Boolean)
+        .join('\n')
+    );
+  }
+
+  const firstRuleLines = Array.from(firstRuleMap.values())
+    .sort((a, b) => a.totalLoss - b.totalLoss)
+    .map(
+      (r) =>
+        `• ${escapeHtml(WHY_LOSS_RULE_LABELS[r.cat])}: <b>${r.count}</b> (${fmtSignedInr(r.totalLoss)})`
+    );
+
+  const topPatternLines = Array.from(patternCount.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([label, cnt]) => `• ${escapeHtml(label)}: <b>${cnt}</b>`);
+
+  const introBlock = [
+    `<b>📉 WHY LOSS BRIEF · ${escapeHtml(analysis.sessionDate)} (4:00 PM IST)</b>`,
+    divider,
+    `<b>Summary</b>`,
+    `• Losing Trades: <b>${losses.length}</b> (SL Hit: <b>${slCount}</b> · Open Loss: <b>${openLossCount}</b>)`,
+    `• Gross Loss: <b>${fmtSignedInr(grossLoss)}</b>  |  Avg: <b>${fmtSignedInr(avgLoss)}</b>`,
+    `• Side: <b>BUY ${buyLosses.length}</b> (${fmtSignedInr(buyLossPnl)}) · <b>SELL ${sellLosses.length}</b> (${fmtSignedInr(sellLossPnl)})`,
+    `• Type: <b>Equity ${eqCount}</b> · <b>Options ${optCount}</b>`,
+    ``,
+    `<b>1️⃣ First Rule That Selected</b>`,
+    ...firstRuleLines,
+    ``,
+    `<b>2️⃣ Top Loss Patterns</b>`,
+    ...topPatternLines,
+    ``,
+    `<b>3️⃣ Losing Trades Breakdown</b>`,
+  ].join('\n');
+
+  const footer = `\n${divider}\n<i>Full 4-step journey in App → Alerts → Why Loss</i>`;
+  const MAX_LEN = 3650;
+  const messages: string[] = [];
+
+  let current = introBlock;
+  for (let i = 0; i < tradeBlocks.length; i++) {
+    const block = tradeBlocks[i];
+    const sep = current.endsWith('Breakdown</b>') ? '\n' : '\n\n';
+    if ((current + sep + block + footer).length > MAX_LEN && current.length > 0) {
+      messages.push(current);
+      current = `<b>📉 WHY LOSS BRIEF · Part ${messages.length + 1}</b>\n${divider}\n${block}`;
+    } else {
+      current += `${sep}${block}`;
+    }
+  }
+  messages.push(`${current}${footer}`);
+  return messages;
+}
+
 export async function sendPostMarketTelegramReport(
   alertsPool: TriggeredAlert[],
   sendTelegramText: (html: string) => Promise<{ ok: boolean; error?: string }>,
-  sendTelegramPhoto?: (
+  _sendTelegramPhoto?: (
     png: Buffer,
     captionHtml?: string,
     opts?: { filename?: string }
@@ -1515,6 +1817,7 @@ export async function sendPostMarketTelegramReport(
   ok: boolean;
   error?: string;
   analysis: PostMarketAnalysisResponse;
+  whyLossSent?: boolean;
   imagesSent?: number;
   totalImages?: number;
 }> {
@@ -1533,87 +1836,7 @@ export async function sendPostMarketTelegramReport(
     };
   }
 
-  // Prefer crisp PNG images: Summary image FIRST, then one separate image per stock/option
-  if (sendTelegramPhoto) {
-    const groups = groupTradesByContract(analysis);
-    const totalImages = 1 + groups.length;
-    let imagesSent = 0;
-
-    // 1. Send Summary Image FIRST
-    const summaryPng = renderPostMarketSummaryPng(analysis, groups);
-    const summaryCaption = [
-      `<b>📊 POST-MARKET 1-LOT SUMMARY · ${escapeHtml(analysis.sessionDate)} (4:00 PM IST)</b>`,
-      `Recommended: <b>${s.uniqueInstruments}</b> instruments (${s.totalAlerts} entries) · Succeeded: <b>${s.succeededCount}</b> · Failed: <b>${s.failedCount}</b>`,
-      `Win Rate: <b>${s.winRate.toFixed(0)}%</b> · Net 1-Lot P&amp;L: <b>${fmtSignedInr(s.totalOneLotPnl)}</b>`,
-      `<i>Sending ${groups.length} individual stock image${groups.length === 1 ? '' : 's'} below…</i>`,
-    ].join('\n');
-
-    const firstRes = await sendTelegramPhoto(summaryPng, summaryCaption, {
-      filename: `postmarket-summary-${analysis.sessionDate}.png`,
-    });
-    if (!firstRes.ok) {
-      return {
-        ok: false,
-        error: firstRes.error,
-        analysis,
-        imagesSent,
-        totalImages,
-      };
-    }
-    imagesSent++;
-
-    // 2. Send one image per stock/contract in strict alphabetical order (safe pacing for Telegram groups)
-    let lastError: string | undefined;
-    for (let i = 0; i < groups.length; i++) {
-      const g = groups[i];
-      await new Promise((r) => setTimeout(r, 350));
-      const stockPng = renderStockAuditPng({
-        group: g,
-        indexNum: i + 1,
-        totalStocks: groups.length,
-        sessionDate: analysis.sessionDate,
-      });
-      const stockNet = g.rows.reduce((acc, r) => acc + r.oneLotPnl, 0);
-      const lastRow = g.rows[g.rows.length - 1];
-      const hitTag =
-        lastRow.t2HitTime
-          ? `T2 @ ${lastRow.t2HitTime}`
-          : lastRow.t1HitTime
-            ? `T1 @ ${lastRow.t1HitTime}`
-            : lastRow.slHitTime
-              ? `SL @ ${lastRow.slHitTime}`
-              : lastRow.outcomeLabel;
-      const slug = g.contractLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-      const caption = [
-        `<b>[${i + 1}/${groups.length}] ${escapeHtml(g.contractLabel)} · ${g.rows[0].side}</b>`,
-        `Net 1-Lot P&amp;L: <b>${fmtSignedInr(stockNet)}</b> · ${escapeHtml(hitTag)}${g.rows.length > 1 ? ` · ${g.rows.length} rows (with Avg)` : ''}`,
-      ].join('\n');
-
-      const sent = await sendTelegramPhoto(stockPng, caption, {
-        filename: `${String(i + 1).padStart(2, '0')}-${slug}.png`,
-      });
-      if (sent.ok) {
-        imagesSent++;
-      } else {
-        lastError = sent.error;
-      }
-    }
-
-    if (imagesSent > 0) {
-      lastReportSentAt = new Date().toISOString();
-      lastReportDateIst = getIstParts().dateStr;
-    }
-
-    return {
-      ok: imagesSent === totalImages,
-      error: imagesSent === totalImages ? undefined : lastError || `Sent ${imagesSent}/${totalImages} images.`,
-      analysis,
-      imagesSent,
-      totalImages,
-    };
-  }
-
-  // Fallback monospace text format if photo sender unavailable
+  // Send clean text report only (post-market PNG image cards disabled per user preference)
   const orderedTrades = analysis.trades;
   const avgByContract = new Map<string, PostMarketStockAverage>();
   for (const avg of analysis.stockAverages) {
@@ -1694,44 +1917,36 @@ export async function sendPostMarketTelegramReport(
     }
   }
 
+  // Send well-designed Why Loss brief text draft right after the 4:00 PM summary
+  let whyLossSent = false;
+  if (allOk) {
+    const whyLossMessages = buildWhyLossTelegramChunks(analysis, alertsPool);
+    whyLossSent = true;
+    for (let i = 0; i < whyLossMessages.length; i++) {
+      await new Promise((r) => setTimeout(r, 400));
+      const wlRes = await sendTelegramText(whyLossMessages[i]);
+      if (!wlRes.ok) {
+        whyLossSent = false;
+        allOk = false;
+        lastError = wlRes.error;
+        break;
+      }
+    }
+  }
+
   if (allOk) {
     lastReportSentAt = new Date().toISOString();
-    lastReportDateIst = getIstParts().dateStr;
   }
-  return { ok: allOk, error: lastError, analysis };
+  return { ok: allOk, error: lastError, analysis, whyLossSent };
 }
 
-export async function renderPostMarketPreviewPng(
-  alertsPool: TriggeredAlert[],
-  type: 'summary' | 'stock',
-  contractLabel?: string,
-  deliveryFilter: 'sent' | 'all' = 'sent'
-): Promise<Buffer | null> {
-  const analysis = await runPostMarketAnalysis(alertsPool, 'today', { deliveryFilter });
-  if (analysis.summary.totalAlerts === 0) return null;
-  const groups = groupTradesByContract(analysis);
-  if (type === 'summary') {
-    return renderPostMarketSummaryPng(analysis, groups);
-  }
-  const idx = contractLabel
-    ? groups.findIndex((g) => g.contractLabel.toUpperCase() === contractLabel.trim().toUpperCase())
-    : 0;
-  const targetIdx = idx >= 0 ? idx : 0;
-  const group = groups[targetIdx];
-  if (!group) return null;
-  return renderStockAuditPng({
-    group,
-    indexNum: targetIdx + 1,
-    totalStocks: groups.length,
-    sessionDate: analysis.sessionDate,
-  });
-}
+let postMarketSendInFlight = false;
 
 export async function runDuePostMarketSchedule(
   getAlertsPool: () => TriggeredAlert[],
   cfg: { postMarketReport: boolean; postMarketReportTime?: string; telegramEnabled: boolean },
   sendTelegramText: (html: string) => Promise<{ ok: boolean; error?: string }>,
-  sendTelegramPhoto?: (
+  _sendTelegramPhoto?: (
     png: Buffer,
     captionHtml?: string,
     opts?: { filename?: string }
@@ -1740,6 +1955,7 @@ export async function runDuePostMarketSchedule(
   const ist = getIstParts();
   if (ist.dayOfWeek === 0 || ist.dayOfWeek === 6) return false;
   if (!cfg.postMarketReport || !cfg.telegramEnabled) return false;
+  if (postMarketSendInFlight) return false;
 
   const rawTime = String(cfg.postMarketReportTime || '16:00').trim();
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(rawTime);
@@ -1748,16 +1964,19 @@ export async function runDuePostMarketSchedule(
   const runKey = `${ist.dateStr}@${targetLabel}`;
   const mins = ist.hour * 60 + ist.minute;
 
-  // Automatically run & send Summary + Individual Stock PNGs within 15-min window from scheduled IST time
+  // Automatically send clean text summary report ONCE within 15-min window from scheduled IST time
   if (mins >= targetMins && mins <= targetMins + 14 && lastReportDateIst !== runKey) {
+    postMarketSendInFlight = true;
     lastReportDateIst = runKey;
-    trackDbWrite(
-      dbSetAppState('postmarket_schedule', { lastReportDateIst, lastEodFinalizeDateIst })
-    );
-    await sendPostMarketTelegramReport(getAlertsPool(), sendTelegramText, sendTelegramPhoto, {
-      deliveryFilter: 'sent',
-    }).catch(() => {});
-    return true;
+    try {
+      await dbSetAppState('postmarket_schedule', { lastReportDateIst, lastEodFinalizeDateIst }).catch(() => {});
+      await sendPostMarketTelegramReport(getAlertsPool(), sendTelegramText, undefined, {
+        deliveryFilter: 'sent',
+      }).catch(() => {});
+      return true;
+    } finally {
+      postMarketSendInFlight = false;
+    }
   }
   return false;
 }

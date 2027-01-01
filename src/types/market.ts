@@ -61,7 +61,8 @@ export interface SmartMoneySnapshot {
   };
   groups: SectorChip[];
   stocks: StockTick[];
-  replaySteps: {
+  replayCount?: number;
+  replaySteps?: {
     minute: number;
     label: string;
     niftyPct: number;
@@ -497,6 +498,8 @@ export interface PersistedAlertOutcome {
   legs?: PostMarketTradeAudit[];
 }
 
+export type TelegramAlertMode = 'ALL_RULES' | 'DZ_SZ_ANCHOR' | 'CONFLUENCE';
+
 export interface AlertScannerConfig {
   autoBuySell: boolean;
   autoSwing: boolean;
@@ -505,6 +508,7 @@ export interface AlertScannerConfig {
   autoOrbVwap: boolean;
   autoDemandSupply: boolean;
   demandSupplyMinScore: number;
+  telegramAlertMode?: TelegramAlertMode;
   requireDsZoneAnchor?: boolean;
   preMarketBattlePlan: boolean;
   preMarketBattlePlanTime: string;
@@ -663,6 +667,7 @@ export interface PostMarketTradeAudit {
   verdictNote: string;
   priceMode: 'live_quote' | 'intraday_candle' | 'delta_estimated';
   title: string;
+  telegramSent?: boolean;
 }
 
 export interface PostMarketStockAverage {

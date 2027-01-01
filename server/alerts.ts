@@ -8,6 +8,7 @@ import type {
   Candle,
   CustomAlertRule,
   DemandSupplyZone,
+  TelegramAlertMode,
   TelegramDeliveryType,
   TelegramDiscoveredChat,
   TelegramLogCategory,
@@ -28,7 +29,6 @@ import {
   getJournalAlerts,
   hydrateJournalFromDb,
   recordAlertInJournal,
-  renderPostMarketPreviewPng,
   runDueOutcomeTracker,
   runDuePostMarketSchedule,
   runPostMarketAnalysis,
@@ -73,7 +73,7 @@ import {
 import { CORE_MAP } from './universe.ts';
 import { getFnoLotSizeMap } from './upstox.ts';
 
-const MAX_ALERTS = 300;
+const MAX_ALERTS = 1000;
 const COOLDOWN_MS = 30 * 60 * 1000; // 30 min cooldown per (symbol + ruleKey) to avoid spam
 
 const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -91,7 +91,8 @@ const config: AlertScannerConfig = {
   autoOrbVwap: true,
   autoDemandSupply: true,
   demandSupplyMinScore: 70,
-  requireDsZoneAnchor: true,
+  telegramAlertMode: 'ALL_RULES',
+  requireDsZoneAnchor: false,
   preMarketBattlePlan: true,
   preMarketBattlePlanTime: '08:55',
   morningTokenCheck: true,
@@ -106,6 +107,25 @@ const config: AlertScannerConfig = {
   telegramEnabled: true,
   ...getPersistedAlertOverrides(),
 };
+if (
+  config.telegramAlertMode !== 'ALL_RULES' &&
+  config.telegramAlertMode !== 'DZ_SZ_ANCHOR' &&
+  config.telegramAlertMode !== 'CONFLUENCE'
+) {
+  config.telegramAlertMode = 'ALL_RULES';
+  config.requireDsZoneAnchor = false;
+}
+
+function resolveTelegramAlertMode(): TelegramAlertMode {
+  if (
+    config.telegramAlertMode === 'ALL_RULES' ||
+    config.telegramAlertMode === 'DZ_SZ_ANCHOR' ||
+    config.telegramAlertMode === 'CONFLUENCE'
+  ) {
+    return config.telegramAlertMode;
+  }
+  return 'ALL_RULES';
+}
 
 const INDEX_SYMBOLS = new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX']);
 function isIndexSymbol(sym: string): boolean {
@@ -491,6 +511,18 @@ export async function ensureAlertsHydrated(): Promise<void> {
       const savedCfg = await dbGetAppState<Partial<AlertScannerConfig>>('alert_config');
       if (savedCfg && typeof savedCfg === 'object') {
         Object.assign(config, savedCfg);
+        if (
+          savedCfg.telegramAlertMode === 'ALL_RULES' ||
+          savedCfg.telegramAlertMode === 'DZ_SZ_ANCHOR' ||
+          savedCfg.telegramAlertMode === 'CONFLUENCE'
+        ) {
+          config.telegramAlertMode = savedCfg.telegramAlertMode;
+          config.requireDsZoneAnchor = savedCfg.telegramAlertMode === 'DZ_SZ_ANCHOR';
+        } else {
+          // Default existing configs without explicit mode selector to ALL_RULES as requested
+          config.telegramAlertMode = 'ALL_RULES';
+          config.requireDsZoneAnchor = false;
+        }
       }
 
       alertsHydratedFromDb = true;
@@ -1453,13 +1485,29 @@ function evaluateTelegramConfluence(
   const confluenceKey = `${sessionDate}:${normSym}:${dir}`;
   const refTimeMs = refTimeIso ? new Date(refTimeIso).getTime() : Date.now();
 
-  const allTodaySym = alerts.filter(
-    (a) =>
+  // Merge live RAM alerts with full journal history (deduped by id) so busy days never lose confluence context
+  const daySymMap = new Map<string, TriggeredAlert>();
+  for (const a of getJournalAlerts()) {
+    if (
       !a.isExitAlert &&
       a.category !== 'CUSTOM' &&
       (a.sessionDate || toIstDateStrAlerts(a.time)) === sessionDate &&
       (a.sym || '').toUpperCase() === normSym
-  );
+    ) {
+      daySymMap.set(a.id, a);
+    }
+  }
+  for (const a of alerts) {
+    if (
+      !a.isExitAlert &&
+      a.category !== 'CUSTOM' &&
+      (a.sessionDate || toIstDateStrAlerts(a.time)) === sessionDate &&
+      (a.sym || '').toUpperCase() === normSym
+    ) {
+      daySymMap.set(a.id, a);
+    }
+  }
+  const allTodaySym = Array.from(daySymMap.values());
 
   // Only pair rules within hybrid freshness window (daily levels stay valid full session; intraday rules within 60 min)
   const matching = allTodaySym.filter((a) => isWithinConfluenceWindow(a, refTimeMs));
@@ -1483,7 +1531,8 @@ function evaluateTelegramConfluence(
   }
 
   // Stocks-only DZ/SZ Anchor Mode: require DS_ZONE + at least 1 agreeing rule from the other 5 (indices exempt)
-  const needDsAnchor = Boolean(config.requireDsZoneAnchor) && !isIndexSymbol(normSym);
+  const mode = resolveTelegramAlertMode();
+  const needDsAnchor = mode === 'DZ_SZ_ANCHOR' && !isIndexSymbol(normSym);
   if (needDsAnchor && !sameCats.has('DS_ZONE')) {
     return { allow: false, reason: 'missing_ds_zone', score, ruleCount, grade, confluenceKey, sameDirCats: sameCats, activeSameDir };
   }
@@ -1728,16 +1777,22 @@ async function emitAlert(
     let prevConfluenceTier: ConfluenceGrade | undefined;
 
     let chartMeta: { matchedRules?: string[]; zone?: DemandSupplyZone | null; candles?: Candle[] } | undefined;
+    const mode = resolveTelegramAlertMode();
     if (!bypassConfluence) {
       const dirBias = resolveDirectionalBias(payload);
-      const cf = evaluateTelegramConfluence(sessionDate, payload.sym, dirBias, time);
-      if (!cf.allow) {
-        return item;
+      let matchedRulesForChart: string[] = [payload.category];
+
+      if (mode !== 'ALL_RULES') {
+        const cf = evaluateTelegramConfluence(sessionDate, payload.sym, dirBias, time);
+        if (!cf.allow) {
+          return item;
+        }
+        confluenceScoreLine = `Score: ${cf.score} pts (${cf.grade})`;
+        confluenceKeyToCommit = cf.confluenceKey;
+        prevConfluenceTier = cf.prevTier;
+        sentConfluenceTier.set(cf.confluenceKey, cf.grade);
+        matchedRulesForChart = Array.from(cf.sameDirCats);
       }
-      confluenceScoreLine = `Score: ${cf.score} pts (${cf.grade})`;
-      confluenceKeyToCommit = cf.confluenceKey;
-      prevConfluenceTier = cf.prevTier;
-      sentConfluenceTier.set(cf.confluenceKey, cf.grade);
 
       if (!isIndexSymbol(payload.sym)) {
         const cached = dsZoneMemo.get(payload.sym.toUpperCase());
@@ -1758,7 +1813,7 @@ async function emitAlert(
             activeZones.sort((a, b) => b.score - a.score)[0] ||
             null;
           chartMeta = {
-            matchedRules: Array.from(cf.sameDirCats),
+            matchedRules: matchedRulesForChart,
             zone: matchedZone,
             candles: cached.candles,
           };
@@ -2815,7 +2870,13 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
     }
     // 8. Trigger & Instant Cross-Check: immediately evaluate all missing rules for any stock that just fired
     // (and re-check pending intraday-fresh single-rule stocks every 60s), bypassing top-40 / top-30 / 5m throttles.
-    if (!blockNewEntries && !marketClosedManual && config.telegramEnabled && getTelegramCreds().configured) {
+    if (
+      resolveTelegramAlertMode() !== 'ALL_RULES' &&
+      !blockNewEntries &&
+      !marketClosedManual &&
+      config.telegramEnabled &&
+      getTelegramCreds().configured
+    ) {
       const nowCheckMs = Date.now();
       const targets = new Map<string, { sym: string; dir: 'BUY' | 'SELL'; isNew: boolean }>();
 
@@ -3012,7 +3073,11 @@ export async function runAlertScan(options?: { manual?: boolean }): Promise<{ ne
           // 8d. DS_ZONE (sub-second secondary check using pre-warmed RAM cache; bypasses top-40 & 5m throttle)
           let matchedZoneForChart: DemandSupplyZone | null = null;
           let candlesForChart: Candle[] | undefined;
-          if (fullTick && config.autoDemandSupply && (!isIndexSymbol(sym) || !config.requireDsZoneAnchor)) {
+          if (
+            fullTick &&
+            config.autoDemandSupply &&
+            (!isIndexSymbol(sym) || resolveTelegramAlertMode() !== 'DZ_SZ_ANCHOR')
+          ) {
             try {
               const dsRes = await getCachedDailyDsZones(sym, st.ltp);
               if (dsRes) {
@@ -3319,8 +3384,7 @@ export function startAlertScanner() {
       postMarketReportTime: config.postMarketReportTime,
       telegramEnabled: config.telegramEnabled,
     }),
-    sendTelegramText,
-    sendTelegramPhoto
+    sendTelegramText
   );
 
   startTomorrowOutlookScheduler(
@@ -3433,8 +3497,7 @@ export async function runBackgroundCronTick(): Promise<{
         postMarketReportTime: config.postMarketReportTime,
         telegramEnabled: config.telegramEnabled,
       },
-      sendTelegramText,
-      sendTelegramPhoto
+      sendTelegramText
     ).catch(() => false);
     if (pmFired) schedulesTriggered.push('postMarketReport');
 
@@ -3541,7 +3604,17 @@ export function updateAlertConfig(patch: Partial<AlertScannerConfig>): AlertScan
   if (typeof patch.autoOptionSignals === 'boolean') config.autoOptionSignals = patch.autoOptionSignals;
   if (typeof patch.autoOrbVwap === 'boolean') config.autoOrbVwap = patch.autoOrbVwap;
   if (typeof patch.autoDemandSupply === 'boolean') config.autoDemandSupply = patch.autoDemandSupply;
-  if (typeof patch.requireDsZoneAnchor === 'boolean') config.requireDsZoneAnchor = patch.requireDsZoneAnchor;
+  if (
+    patch.telegramAlertMode === 'ALL_RULES' ||
+    patch.telegramAlertMode === 'DZ_SZ_ANCHOR' ||
+    patch.telegramAlertMode === 'CONFLUENCE'
+  ) {
+    config.telegramAlertMode = patch.telegramAlertMode;
+    config.requireDsZoneAnchor = patch.telegramAlertMode === 'DZ_SZ_ANCHOR';
+  } else if (typeof patch.requireDsZoneAnchor === 'boolean') {
+    config.requireDsZoneAnchor = patch.requireDsZoneAnchor;
+    config.telegramAlertMode = patch.requireDsZoneAnchor ? 'DZ_SZ_ANCHOR' : 'ALL_RULES';
+  }
   if (typeof patch.demandSupplyMinScore === 'number' && Number.isFinite(patch.demandSupplyMinScore)) {
     config.demandSupplyMinScore = Math.max(55, Math.min(95, Math.round(patch.demandSupplyMinScore)));
   }
@@ -3591,15 +3664,7 @@ export async function getPostMarketAudit(
 }
 
 export async function triggerPostMarketTelegramReport(deliveryFilter: 'sent' | 'all' = 'sent') {
-  return sendPostMarketTelegramReport(alerts, sendTelegramText, sendTelegramPhoto, { deliveryFilter });
-}
-
-export async function getPostMarketPreviewImage(
-  type: 'summary' | 'stock',
-  contractLabel?: string,
-  deliveryFilter: 'sent' | 'all' = 'sent'
-) {
-  return renderPostMarketPreviewPng(alerts, type, contractLabel, deliveryFilter);
+  return sendPostMarketTelegramReport(alerts, sendTelegramText, undefined, { deliveryFilter });
 }
 
 export async function probeTelegramBot(): Promise<{

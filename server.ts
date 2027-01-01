@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import compression from 'compression';
 import crypto from 'crypto';
 import express from 'express';
 import http from 'http';
@@ -43,7 +44,6 @@ import {
   getAlertsState,
   getLiveZoneChartPreview,
   getPostMarketAudit,
-  getPostMarketPreviewImage,
   getPrimaryEnvChatIds,
   getPrimaryTelegramOtpTarget,
   getTelegramBotUsername,
@@ -177,6 +177,7 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   const httpServer = http.createServer(app);
+  app.use(compression({ threshold: 1024 }));
   app.use(express.json({ limit: '16kb' }));
 
   // Hardened security headers (CSP, HSTS, nosniff, Referrer-Policy, Permissions-Policy, no-store on /api/*)
@@ -607,14 +608,32 @@ async function startServer() {
     }
   });
 
-  // Smart Money live F&O tape + replay frames
+  // Smart Money live F&O tape (lightweight: replay frames fetched on demand via /api/sm/replay)
   app.get('/api/sm/live', requireAccessWhenLocked, async (_req, res) => {
     try {
       const data = await getSmartMoneySnapshot();
+      const { replaySteps, ...liveOnly } = data;
       res.setHeader('Cache-Control', 'no-store');
-      res.json(data);
+      res.json({
+        ...liveOnly,
+        replayCount: replaySteps?.length ?? 0,
+      });
     } catch (err: any) {
       res.status(502).json({ error: err?.message || 'Failed to load Smart Money feed' });
+    }
+  });
+
+  // Smart Money intraday session replay frames (fetched on demand when Session Replay is opened)
+  app.get('/api/sm/replay', requireAccessWhenLocked, async (_req, res) => {
+    try {
+      const data = await getSmartMoneySnapshot();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        updatedAt: data.updatedAt,
+        replaySteps: data.replaySteps ?? [],
+      });
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to load session replay frames' });
     }
   });
 
@@ -835,12 +854,18 @@ async function startServer() {
     }
   });
 
-  // Live Alerts & Telegram Notifier endpoints (redact recipient PII when unauthenticated)
+  // Live Alerts & Telegram Notifier endpoints (redact recipient PII when unauthenticated & omit heavy savedOutcome.legs)
   const serializeAlertsStateFor = (req: express.Request) => {
     const state = getAlertsState();
+    const compactAlerts = state.alerts.map((a) => {
+      if (!a.savedOutcome?.legs) return a;
+      const { legs: _legs, ...outcomeSummary } = a.savedOutcome;
+      return { ...a, savedOutcome: outcomeSummary };
+    });
     if (!isRequestAuthenticated(req)) {
       return {
         ...state,
+        alerts: compactAlerts,
         telegram: {
           ...state.telegram,
           primaryChatIdsCount: 0,
@@ -854,7 +879,10 @@ async function startServer() {
         },
       };
     }
-    return state;
+    return {
+      ...state,
+      alerts: compactAlerts,
+    };
   };
 
   // Firebase Auth user sync endpoint (Cloud SQL users table)
@@ -910,6 +938,12 @@ async function startServer() {
       autoOptionSignals: typeof body.autoOptionSignals === 'boolean' ? body.autoOptionSignals : undefined,
       autoOrbVwap: typeof body.autoOrbVwap === 'boolean' ? body.autoOrbVwap : undefined,
       autoDemandSupply: typeof body.autoDemandSupply === 'boolean' ? body.autoDemandSupply : undefined,
+      telegramAlertMode:
+        body.telegramAlertMode === 'ALL_RULES' ||
+        body.telegramAlertMode === 'DZ_SZ_ANCHOR' ||
+        body.telegramAlertMode === 'CONFLUENCE'
+          ? body.telegramAlertMode
+          : undefined,
       requireDsZoneAnchor: typeof body.requireDsZoneAnchor === 'boolean' ? body.requireDsZoneAnchor : undefined,
       demandSupplyMinScore: typeof body.demandSupplyMinScore === 'number' ? body.demandSupplyMinScore : undefined,
       preMarketBattlePlan: typeof body.preMarketBattlePlan === 'boolean' ? body.preMarketBattlePlan : undefined,
@@ -980,24 +1014,6 @@ async function startServer() {
       res.json(data);
     } catch (err: any) {
       res.status(502).json({ error: err?.message || 'Failed to run Post-Market 1-Lot analysis' });
-    }
-  });
-
-  app.get('/api/postmarket/image', requireAccessWhenLocked, imageLimiter, async (req, res) => {
-    const type = req.query.type === 'stock' ? 'stock' : 'summary';
-    const label = typeof req.query.label === 'string' ? req.query.label.slice(0, 40) : undefined;
-    const delivery = req.query.delivery === 'all' ? 'all' : 'sent';
-    try {
-      await ensureAlertsHydrated();
-      const png = await getPostMarketPreviewImage(type, label, delivery);
-      if (!png) {
-        return res.status(404).json({ error: 'No logged post-market trades available to render yet.' });
-      }
-      res.setHeader('Content-Type', 'image/png');
-      res.setHeader('Cache-Control', 'no-store');
-      res.send(png);
-    } catch (err: any) {
-      res.status(502).json({ error: err?.message || 'Failed to render post-market PNG image' });
     }
   });
 

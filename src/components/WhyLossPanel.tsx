@@ -599,6 +599,14 @@ export function WhyLossPanel({
           </div>
         </div>
 
+        {(deliveryFilter === 'all' || (sentAlertsCount === 0 && totalAlertsCount > 0)) && (
+          <p className="mt-2.5 rounded-md border border-[#f2d398] bg-[#fff8ea] px-3 py-2 text-[11px] font-medium text-[#8a5700]">
+            {deliveryFilter === 'all'
+              ? 'Showing All Alerts (including unsent or dev-only scans). Switch to Telegram Sent to inspect live sent trades only.'
+              : 'No Telegram-sent alerts found on this environment yet (dev logs stay separate from your published live URL).'}
+          </p>
+        )}
+
         {/* Summary KPI Strip */}
         <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
           <div className="rounded-md border border-[#eef1f5] bg-[#f8f9fb] p-3">
