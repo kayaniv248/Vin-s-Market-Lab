@@ -313,12 +313,19 @@ export default function App() {
       {/* Clean 3-Zone Top Bar */}
       <header className="sticky top-0 z-30 border-b border-[#d9dee6] bg-white">
         <div className="mx-auto flex h-12 max-w-[1400px] items-center justify-between gap-4 px-3 sm:gap-8 sm:px-6 lg:h-14">
-          {/* Zone 1: Wordmark */}
+          {/* Zone 1: Logo + Wordmark */}
           <button
             onClick={() => setTab('smart')}
-            className="font-display text-xl font-bold tracking-tight text-[#141a26] whitespace-nowrap shrink-0 sm:text-2xl"
+            className="inline-flex items-center gap-2 font-display text-xl font-bold tracking-tight text-[#141a26] whitespace-nowrap shrink-0 sm:text-2xl"
           >
-            Vin&apos;s <span className="text-[#1b8a4b]">Market</span>
+            <img
+              src="/assets/aistudio/file_0000000024dc921287a1e1191a0b0a69_9ba11f35.png"
+              alt="Vin's Market"
+              className="h-8 w-8 rounded-lg object-cover shrink-0 shadow-xs"
+            />
+            <span>
+              Vin&apos;s <span className="text-[#1b8a4b]">Market</span>
+            </span>
           </button>
 
           {/* Zone 2: Desktop Single-Line Navigation Links (mobile/tablet uses bottom bar below) */}

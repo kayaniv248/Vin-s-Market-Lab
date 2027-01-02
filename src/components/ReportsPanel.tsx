@@ -5,7 +5,6 @@ import {
   Download,
   RefreshCw,
   Search,
-  Send,
 } from 'lucide-react';
 import type {
   PostMarketOutcome,
@@ -99,8 +98,6 @@ export function ReportsPanel({ onSelectSymbol }: ReportsPanelProps) {
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
 
   const [exportingFmt, setExportingFmt] = useState<ExportFormat | null>(null);
-  const [sendFmt, setSendFmt] = useState<ExportFormat>('jpg');
-  const [sendingTg, setSendingTg] = useState(false);
   const [actionNotice, setActionNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
   const reqSeqRef = useRef(0);
@@ -222,54 +219,6 @@ export function ReportsPanel({ onSelectSymbol }: ReportsPanelProps) {
     }
   };
 
-  const handleSendTelegram = async () => {
-    setSendingTg(true);
-    setActionNotice(null);
-    try {
-      const payload =
-        activeTab === 'telegram'
-          ? {
-              tab: 'telegram',
-              format: sendFmt,
-              from: tgFrom || undefined,
-              to: tgTo || undefined,
-              category: tgCategory !== 'ALL' ? tgCategory : undefined,
-              status: tgStatus !== 'ALL' ? tgStatus : undefined,
-              search: tgSearch.trim() || undefined,
-            }
-          : {
-              tab: activeTab,
-              format: sendFmt,
-              period: activePeriodKey,
-              delivery,
-              inst: instFilter !== 'ALL' ? instFilter : undefined,
-              outcome: outcomeFilter !== 'ALL' ? outcomeFilter : undefined,
-              search: searchQuery.trim() || undefined,
-            };
-
-      const res = await authFetch('/api/reports/send-telegram', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const json = await res.json();
-      if (!res.ok || !json?.ok) {
-        throw new Error(json?.error || `Telegram send failed (HTTP ${res.status})`);
-      }
-      setActionNotice({
-        tone: 'ok',
-        text: `Sent ${json.filename || `${sendFmt.toUpperCase()} report`} to Telegram (${json.deliveredCount ?? 1}/${json.totalTargets ?? 1}).`,
-      });
-      if (activeTab === 'telegram') {
-        loadData();
-      }
-    } catch (err: any) {
-      setActionNotice({ tone: 'err', text: err?.message || 'Could not send report to Telegram.' });
-    } finally {
-      setSendingTg(false);
-    }
-  };
-
   const handleDrillDown = (key: string) => {
     if (activeTab === 'yearly') {
       setPeriodMonth(key);
@@ -324,7 +273,7 @@ export function ReportsPanel({ onSelectSymbol }: ReportsPanelProps) {
             ))}
           </div>
 
-          {/* Export & Send to Telegram */}
+          {/* Export Downloads */}
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center overflow-hidden rounded-md border border-[#d9dee6] bg-white">
               {(['pdf', 'jpg', 'csv'] as ExportFormat[]).map((fmt, idx) => (
@@ -341,28 +290,6 @@ export function ReportsPanel({ onSelectSymbol }: ReportsPanelProps) {
                   {exportingFmt === fmt ? '…' : fmt.toUpperCase()}
                 </button>
               ))}
-            </div>
-
-            <div className="flex items-center gap-1">
-              <select
-                value={sendFmt}
-                onChange={(e) => setSendFmt(e.target.value as ExportFormat)}
-                aria-label="Telegram report format"
-                className="min-h-[36px] rounded-md border border-[#d9dee6] bg-[#f8f9fb] px-2 text-xs font-semibold text-[#141a26]"
-              >
-                <option value="jpg">JPG</option>
-                <option value="pdf">PDF</option>
-                <option value="csv">CSV</option>
-              </select>
-              <button
-                type="button"
-                disabled={sendingTg}
-                onClick={handleSendTelegram}
-                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md bg-[#141a26] px-3 text-xs font-semibold text-white hover:bg-[#263042] disabled:opacity-60 whitespace-nowrap shrink-0"
-              >
-                <Send className="h-3.5 w-3.5" />
-                {sendingTg ? 'Sending…' : 'Send to Telegram'}
-              </button>
             </div>
 
             <button
